@@ -502,6 +502,29 @@
     else msgsEl.appendChild(box);
   }
 
+  function terminalStatus(focus) {
+    var lines = ['| شاخص | آخرین مقدار | ۷ روز | ۳۰ روز | منبع و تاریخ |', '|---|---|---|---|---|'];
+    var missing = [];
+    function percent(value) {
+      return Number.isFinite(value) ? value.toFixed(2) + '٪' : '—';
+    }
+    function append(row) {
+      if (!Number.isFinite(row.latest)) {
+        missing.push(row.label + ' · ' + (row.note || 'داده ندارد'));
+        return;
+      }
+      var source = (row.src || '—') + (row.delayed ? ' (تأخیری)' : '') + ' ' + String(row.asOf || '').slice(0, 10);
+      lines.push('| ' + [row.label, row.latest + ' ' + row.unit, percent(row.change7), percent(row.change30), source].join(' | ') + ' |');
+    }
+    focus.rows.forEach(function (row) {
+      append(row);
+      if (row.extra) append(row.extra);
+    });
+    lines.push('', 'خط تیره نشان‌دهندهٔ کمبود داده برای محاسبهٔ تغییر است.');
+    if (missing.length) lines.push('**شاخص‌های بدون داده**', missing.join('\n'));
+    return { reply: lines.join('\n'), model: 'ALX · مانیتور بازار' };
+  }
+
   function runTask(task, label, prompt, news, extra) {
     if (busy) return;
     openPanel();
@@ -531,7 +554,9 @@
         if (painted) paint(painted, true);
       }, 60);
     }
-    (task === 'agent' ? api(payload) : apiStream(payload, onDelta))
+    var response = task === 'data' ? fetchFocus().then(terminalStatus)
+      : task === 'agent' ? api(payload) : apiStream(payload, onDelta);
+    response
       .then(function (j) {
         if (paintTimer) { clearTimeout(paintTimer); paintTimer = 0; }
         var reply = String(j.reply || painted || '').trim() || 'پاسخی دریافت نشد.';
@@ -598,7 +623,7 @@
     else if (k === 'flowchart') runFlowchart();
     else if (k === 'newsnetwork') runNewsNetwork();
     else if (k === 'data') {
-      runTask('agent', 'وضعیت داده‌های ترمینال', 'بر اساس داده‌های زنده، کدام شاخص‌ها داده دارند و کدام منابع بدون داده‌اند؟ برای هر شاخص فعال آخرین مقدار، تغییر ۷ و ۳۰ روزه و منبع را در یک جدول کوتاه بنویس و محدودیت‌های داده را توضیح بده.');
+      runTask('data', 'وضعیت داده‌های ترمینال');
     }
   });
 
