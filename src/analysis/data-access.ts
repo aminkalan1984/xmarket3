@@ -4,6 +4,8 @@ import type { AnalysisConfig } from './config.ts';
 import { bestQuote, exchangeOf, pointInTime, tradeDate } from './quality.ts';
 import type { DailyPoint, DataSource, InstrumentMeta, Traced } from './types.ts';
 
+export const ANALYSIS_HISTORY_DAYS = 1200;
+
 export class DataAccess {
   private histCache = new Map<string, DailyPoint[]>();
 
@@ -25,7 +27,7 @@ export class DataAccess {
   }
 
   /** Daily history keyed by trading date; SIM never enters; PIT-filtered in backtests. */
-  hist(id: string, days = 1200): DailyPoint[] {
+  hist(id: string, days = ANALYSIS_HISTORY_DAYS): DailyPoint[] {
     const key = `${id}|${days}`;
     const c = this.histCache.get(key);
     if (c) return c;

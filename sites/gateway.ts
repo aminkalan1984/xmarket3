@@ -1,4 +1,5 @@
 import { pullLondon, pullShanghai } from '../src/exchanges.ts';
+import { ANALYSIS_HISTORY_DAYS } from '../src/analysis/data-access.ts';
 // On-demand data layer for the deployed terminal.
 //
 // The Node gateway (`server.ts`) keeps adapters running in the background forever. A Worker
@@ -827,7 +828,7 @@ function serializeState(): CacheDoc {
   }
   const history: CacheDoc['history'] = {};
   for (const id of hub.store.idsWithHistory()) {
-    const pts = hub.store.history(id, 400, src => src === 'SINA');
+    const pts = hub.store.history(id, ANALYSIS_HISTORY_DAYS, src => src === 'SINA');
     if (pts.length === 0) continue;
     history[id] = { src: pts[pts.length - 1][2] || 'GATEWAY', points: pts.map((p) => [p[0], p[1]]) };
   }
