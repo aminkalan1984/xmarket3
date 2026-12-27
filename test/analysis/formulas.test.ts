@@ -103,6 +103,25 @@ test('MIS: inputs too far apart are flagged, not silently combined (P3)', () => 
   assert.equal(r.get('X_CWR')!.value!.fresh, 'MIS');
 });
 
+test('M+1 requires a current aligned curve and retains explicit sale overrides', () => {
+  const cfg = testCfg();
+  cfg.trader.buy_fob = { mode: 'fixed', fixed_usd_t: 410 };
+  const price = (threeMonth: ReturnType<typeof q>[], overrides = {}) => {
+    const ds = memDS({ inst: {}, latest: { LME_CASH: [q('LME_CASH', 2500, NOW)], LME_3M: threeMonth } });
+    return traderMargin(new DataAccess(ds, cfg), cfg, overrides);
+  };
+  for (const quotes of [[], [q('LME_3M', 2600)], [q('LME_3M', 2600, NOW, 'SNAPSHOT')]]) {
+    const margin = price(quotes);
+    assert.equal(margin.sellPrice, null);
+    assert.equal(margin.grossSpread, null);
+    assert.ok(margin.missing.some(m => m.id === 'LME_3M'));
+  }
+  assert.equal(price([], { sell: 2530 }).sellPrice, 2530);
+  const valid = price([q('LME_3M', 2600, NOW)]);
+  assert.ok(valid.sellPrice! > 2500 && valid.sellPrice! < 2600);
+  assert.ok(valid.inputs.some(q => q.id === 'LME_3M'));
+});
+
 test('E: trader margin and greeks (hand calc)', () => {
   const cfg = testCfg();
   cfg.trader.sell_qp = 'BL_date'; // use spot mark (no interpolation) for a clean hand calculation
