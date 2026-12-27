@@ -58,7 +58,8 @@ export function bestQuote(id: string, quotes: QuoteLike[], meta: InstrumentMeta 
   const tol = meta?.freq === 'rt' ? cfg.div_tolerance_pct.rt : cfg.div_tolerance_pct.d;
   const bt = Date.parse(best.q.ts);
   const div = graded
-    .filter((g) => g !== best && srcBase(g.q.src) !== 'SNAPSHOT' && Math.abs(Date.parse(g.q.ts) - bt) <= DAY_MS)
+    .filter((g) => g !== best && srcBase(g.q.src) !== srcBase(best.q.src) &&
+      (g.q.cad === 'rt') === (best.q.cad === 'rt') && srcBase(g.q.src) !== 'SNAPSHOT' && Math.abs(Date.parse(g.q.ts) - bt) <= DAY_MS)
     .filter((g) => (Math.abs(g.q.v - best.q.v) / Math.max(1e-9, Math.abs(best.q.v))) * 100 > tol)
     .map((g) => ({ src: g.q.src, v: g.q.v, ts: g.q.ts }));
   return {

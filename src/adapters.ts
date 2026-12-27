@@ -1,3 +1,4 @@
+import { pullLondon, pullShanghai, validDay } from './exchanges.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AdapterLike, AdapterStatus, GatewayConfig, Hub, NewsInput, QuoteInput } from './hub.ts';
@@ -148,50 +149,67 @@ export class WestmetallAdapter extends Adapter {
       if (!mon) continue;
       const d = `${m[3]}-${mon}-${m[1].padStart(2, '0')}`;
       const vals = cells.slice(1, 4).map((x) => Number(x.replace(/,/g, '')));
-      if (vals.some((v) => !Number.isFinite(v))) continue;
+      if (!validDay(d) || vals.some(v => !Number.isFinite(v) || v <= 0)) continue;
       map.set(d, [d, vals[0], vals[1], vals[2]]);
     }
     return Array.from(map.values()).sort((a, b) => a[0].localeCompare(b[0]));
   }
 
-  async run(): Promise<void> {
-    const every = Math.max(900, Number(this.cfg.interval_seconds ?? 1800));
-    let first = true;
+  private previous: { year: number; rows: Array<[string, number, number, number]> } | null = null;
+
+  async refresh() {
+    const url = String(this.cfg.url || WestmetallAdapter.URL);
+    const response = await fetch(url, { headers: UA, signal: AbortSignal.timeout(20000) });
+    if (!response.ok) throw new Error('Westmetall HTTP ' + response.status);
+    const rows = WestmetallAdapter.parse(await response.text());
+    const latest = rows.pop();
+    if (!latest) throw new Error('Westmetall · no valid rows');
+    const year = Number(latest[0].slice(0, 4));
+    if (url === WestmetallAdapter.URL && this.previous?.year !== year) {
+      try {
+        const prior = await fetch(url + '&year=' + (year - 1), { headers: UA, signal: AbortSignal.timeout(10000) });
+        if (prior.ok) {
+          const parsed = WestmetallAdapter.parse(await prior.text()).filter(row => row[0].startsWith((year - 1) + '-'));
+          if (parsed.length) this.previous = { year, rows: parsed };
+        }
+      } catch { /* current-year data remains available */ }
+    }
+    if (this.previous?.year === year) rows.unshift(...this.previous.rows);
+    const series = ['LME_CASH', 'LME_3M', 'LME_STOCK'];
+    const rejected = [];
+    for (const [i, id] of series.entries()) {
+      // Keep the newest value behind the Hub jump gate, including during backfill.
+      await this.hub.publishHistory(id, this.src, rows.map(row => [row[0], Number(row[i + 1])]));
+      const result = await this.emit({
+        id, v: latest[i + 1], ts: latest[0] + 'T00:00:00Z', cad: 'd', note: 'Westmetall · LME Aluminium',
+      });
+      if (!result.ok) rejected.push(id);
+    }
+    if (rejected.length) throw new Error('Westmetall rejected · ' + rejected.join(', '));
+    this.ok((rows.length + 1) + ' rows · last ' + latest[0]);
+  }
+
+  async run() {
+    while (!this.stopFlag) {
+      await this.refresh().catch(e => this.err(e.message));
+      await sleep(Math.max(900, Number(this.cfg.interval_seconds ?? 1800)) * 1000);
+    }
+  }
+}
+
+export class SinaLondonAdapter extends Adapter {
+  name = 'sina_lme';
+  src = 'SINA';
+
+  async run() {
     while (!this.stopFlag) {
       try {
-        const url = String(this.cfg.url || WestmetallAdapter.URL);
-        const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(30000) });
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const text = await r.text();
-        const rows = WestmetallAdapter.parse(text);
-        if (rows.length === 0) {
-          throw new Error('no rows parsed — page layout may have changed');
-        }
-        if (first) {
-          await this.hub.publishHistory('LME_CASH', 'WESTMETALL', rows.map((x) => [x[0], x[1]]));
-          await this.hub.publishHistory('LME_3M', 'WESTMETALL', rows.map((x) => [x[0], x[2]]));
-          await this.hub.publishHistory('LME_STOCK', 'WESTMETALL', rows.map((x) => [x[0], x[3]]));
-          first = false;
-        }
-        const [d, cash, m3, stk] = rows[rows.length - 1];
-        for (const [iid, v] of [
-          ['LME_CASH', cash],
-          ['LME_3M', m3],
-          ['LME_STOCK', stk],
-        ] as const) {
-          await this.emit({
-            id: iid,
-            v,
-            ts: d,
-            cad: 'd',
-            note: 'Westmetall table (LME cash-settlement / 3-month / stock)',
-          });
-        }
-        this.ok(`${rows.length} rows · last ${d}`);
+        this.ok(await pullLondon(this.hub));
+        this.count++;
       } catch (e) {
         this.err(e instanceof Error ? e.message : String(e));
       }
-      await sleep(every * 1000);
+      await sleep(Math.max(60, Number(this.cfg.interval_seconds ?? 120)) * 1000);
     }
   }
 }
@@ -420,27 +438,6 @@ export class ShfePublicAdapter extends Adapter {
   name = 'shfe';
   src = 'SHFE';
 
-  private async fetchKLine(sym: string): Promise<Array<[string, number]>> {
-    const r = await fetch(
-      `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_${sym}=/InnerFuturesNewService.getDailyKLine?symbol=${encodeURIComponent(sym)}`,
-      { headers: { ...UA, Referer: 'https://finance.sina.com.cn' }, signal: AbortSignal.timeout(15000) },
-    );
-    if (!r.ok) return [];
-    const txt = await r.text();
-    const start = txt.indexOf('[');
-    const end = txt.lastIndexOf(']');
-    if (start < 0 || end <= start) return [];
-    const arr = JSON.parse(txt.slice(start, end + 1)) as Array<{ d?: string; c?: string | number }>;
-    const pts: Array<[string, number]> = [];
-    for (const row of arr.slice(-400)) {
-      const v = Number(row.c);
-      if (row.d && /^\d{4}-\d{2}-\d{2}/.test(row.d) && Number.isFinite(v) && v > 0) {
-        pts.push([row.d.slice(0, 10), v]);
-      }
-    }
-    return pts;
-  }
-
   private async fetchWarrants(first: boolean): Promise<number> {
     const pageSize = first ? 120 : 5;
     const url =
@@ -474,73 +471,20 @@ export class ShfePublicAdapter extends Adapter {
     return res.ok ? 1 : 0;
   }
 
-  async run(): Promise<void> {
-    const every = Math.max(30, Number(this.cfg.interval_seconds ?? 60));
-    let first = true;
-
+  async run() {
+    const every = Math.max(60, Number(this.cfg.interval_seconds ?? 60));
+    let lastHistory = 0;
     while (!this.stopFlag) {
       try {
-        let updated = 0;
-        if (first) {
-          const [alHist, aoHist] = await Promise.all([
-            this.fetchKLine('AL0').catch(() => []),
-            this.fetchKLine('AO0').catch(() => []),
-          ]);
-          if (alHist.length > 0) await this.hub.publishHistory('SHFE_AL', 'SHFE', alHist);
-          if (aoHist.length > 0) await this.hub.publishHistory('SHFE_AO', 'SHFE', aoHist);
-        }
-
-        const r = await fetch('https://hq.sinajs.cn/list=nf_AL0,nf_AO0', {
-          headers: { ...UA, Referer: 'https://finance.sina.com.cn' },
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!r.ok) throw new Error(`Sina HTTP ${r.status}`);
-        const text = await r.text();
-        const map: Record<string, string> = { nf_AL0: 'SHFE_AL', nf_AO0: 'SHFE_AO' };
-        for (const line of text.split(/\r?\n/)) {
-          const m = /hq_str_(nf_\w+)="([^"]*)"/.exec(line);
-          if (!m || !map[m[1]]) continue;
-          const iid = map[m[1]];
-          const f = m[2].split(',');
-          const last = Number(f[8]);
-          if (!Number.isFinite(last) || last <= 0) continue;
-
-          let tsEpoch = utcnow();
-          const hhmmss = (f[1] || '').trim();
-          const dStr = (f[17] || '').trim();
-          if (/^\d{6}$/.test(hhmmss) && /^\d{4}-\d{2}-\d{2}$/.test(dStr)) {
-            const isoCst = `${dStr}T${hhmmss.slice(0, 2)}:${hhmmss.slice(2, 4)}:${hhmmss.slice(4, 6)}+08:00`;
-            const ms = Date.parse(isoCst);
-            if (Number.isFinite(ms)) {
-              tsEpoch = Math.min(ms / 1000, utcnow());
-            }
-          }
-
-          const numOrUndef = (s: string | undefined) => {
-            const n = Number(s);
-            return Number.isFinite(n) && n > 0 ? n : undefined;
-          };
-
-          const res = await this.emit({
-            id: iid,
-            v: last,
-            ts: tsEpoch,
-            open: numOrUndef(f[2]),
-            high: numOrUndef(f[3]),
-            low: numOrUndef(f[4]),
-            bid: numOrUndef(f[6]),
-            ask: numOrUndef(f[7]),
-            prev: numOrUndef(f[10]),
-            cad: 'rt',
-            note: `Sina SHFE ${m[1].replace('nf_', '')}`,
-          });
-          if (res.ok) updated++;
-        }
-
-        updated += await this.fetchWarrants(first).catch(() => 0);
-        first = false;
-        this.ok(`${updated} SHFE series updated`);
+        const history = Date.now() - lastHistory > 30 * 60000;
+        const result = await pullShanghai(this.hub, history);
+        if (result.complete) lastHistory = Date.now();
+        this.count += result.count;
+        if (result.count === 2) this.ok(result.msg);
+        else this.err(result.msg);
+        if (history) await this.fetchWarrants(true).catch(() => 0);
       } catch (e) {
+        lastHistory = 0;
         this.err(e instanceof Error ? e.message : String(e));
       }
       await sleep(every * 1000);
@@ -1676,6 +1620,7 @@ export function buildAdapters(hub: Hub, cfg: GatewayConfig): Record<string, Adap
     bloomberg: new BloombergAdapter(hub, acfg.bloomberg),
     westmetall: new WestmetallAdapter(hub, acfg.westmetall),
     metalcharts: new MetalChartsAdapter(hub, acfg.metalcharts),
+    sina_lme: new SinaLondonAdapter(hub, acfg.sina_lme),
     shfe: new ShfePublicAdapter(hub, acfg.shfe),
     ecb: new FrankfurterAdapter(hub, acfg.ecb),
     treasury: new TreasuryAdapter(hub, acfg.treasury),

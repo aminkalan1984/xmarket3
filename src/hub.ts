@@ -1,3 +1,4 @@
+import { tradeDate, exchangeOf } from './analysis/quality.ts';
 import type { WebSocket } from 'ws';
 
 export const VERSION = '2.0.0';
@@ -210,7 +211,8 @@ export class Store {
     if (this.ticks.length > 50000) {
       this.ticks.splice(0, this.ticks.length - 50000);
     }
-    this.daily(q.id, dayKey(q.ts_epoch), q.src, q.v);
+    const date = q.cad === 'rt' ? tradeDate(exchangeOf(q.id), q.ts) : dayKey(q.ts_epoch);
+    this.daily(q.id, date, q.src, q.v);
   }
 
   daily(iid: string, date: string, src: string, v: number): void {
@@ -232,7 +234,7 @@ export class Store {
     // In-memory store; kept for API parity
   }
 
-  history(iid: string, days = 400): Array<[string, number, string]> {
+  history(iid: string, days = 400, exclude?: (src: string) => boolean): Array<[string, number, string]> {
     const byDate = this.dailyMap.get(iid);
     if (!byDate) return [];
     const cut = dayKey(utcnow() - days * DAY);
@@ -245,8 +247,9 @@ export class Store {
       let bestV = 0;
       let bestS = '';
       for (const [s, v] of bySrc.entries()) {
+        if (exclude?.(s)) continue;
         const p = SRC_PRIORITY[srcBase(s)] ?? 7;
-        if (p < bestP) {
+        if (p < bestP || (p === bestP && s.endsWith(':daily') && !bestS.endsWith(':daily'))) {
           bestP = p;
           bestV = v;
           bestS = s;

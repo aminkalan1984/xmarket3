@@ -23,7 +23,8 @@ export function hubDataSource(hub: Hub): DataSource {
   return {
     instruments: () => hub.instruments,
     latest: (id) => Array.from(hub.latest.get(id)?.values() || []).map((q) => ({ id: q.id, v: q.v, ts: q.ts, src: q.src, cad: q.cad, delayed: q.delayed, flags: q.flags, note: q.note })),
-    history: (id, days) => hub.store.history(id, days).map(([date, v, src]) => ({ date, v, src })),
+    // A delayed Sina tick is a mark, not the daily close used for training and scoring.
+    history: (id, days) => hub.store.history(id, days, src => src === 'SINA').map(([date, v, src]) => ({ date, v, src })),
     news: (limit) => hub.store.news(limit),
     now: () => Date.now(),
   };

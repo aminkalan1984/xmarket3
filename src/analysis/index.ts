@@ -1,6 +1,7 @@
 // Wiring for the Node gateway: Hub → DataSource, REST /api/analysis/* (via the shared handler in http.ts),
 // WebSocket "analysis" push, server-side alerts. Purely additive: no existing route, message type or field changes.
 
+import { MarketAgent } from './agent.ts';
 import type { Express, Request, Response } from 'express';
 import type { GatewayConfig, Hub } from '../hub.ts';
 import { requireAnalysisConfig, type AnalysisConfig } from './config.ts';
@@ -12,6 +13,7 @@ export { hubDataSource, slimState };
 export interface AnalysisHandle {
   readonly engine: InsightEngine | null;
   cfg: AnalysisConfig | null;
+  agent: MarketAgent;
   start(): void;
   stop(): void;
   setStore(s: ForecastStore): void;
@@ -21,6 +23,8 @@ export function attachAnalysis(app: Express, hub: Hub, gcfg: GatewayConfig): Ana
   const cfg = requireAnalysisConfig((gcfg as unknown as { analysis?: unknown }).analysis);
   const ds = hubDataSource(hub);
   let engine: InsightEngine | null = null;
+  const agent = new MarketAgent();
+  let startup: NodeJS.Timeout | null = null;
   let timer: NodeJS.Timeout | null = null;
   let lastPushed = '';
   const make = (store: ForecastStore) => (cfg && cfg.enabled !== false ? new InsightEngine(ds, cfg, store, (t) => hub.alerts.notify(t)) : null);
@@ -39,6 +43,7 @@ export function attachAnalysis(app: Express, hub: Hub, gcfg: GatewayConfig): Ana
   return {
     get engine() { return engine; },
     cfg,
+    agent,
     setStore(s) { engine = make(s); },
     start() {
       if (!engine || !cfg) return;
@@ -46,6 +51,7 @@ export function attachAnalysis(app: Express, hub: Hub, gcfg: GatewayConfig): Ana
       const tick = () => {
         try {
           const s = engine!.state();
+          agent.cycle(engine!, cfg!, ds, text => { void hub.alerts.notify(text); });
           if (s.generatedAt !== lastPushed) {
             lastPushed = s.generatedAt;
             void hub.broadcast({
@@ -57,9 +63,9 @@ export function attachAnalysis(app: Express, hub: Hub, gcfg: GatewayConfig): Ana
           }
         } catch (e) { hub.note('err', `analysis: ${e instanceof Error ? e.message : String(e)}`); }
       };
-      setTimeout(tick, 5000);
+      startup = setTimeout(tick, 5000);
       timer = setInterval(tick, every);
     },
-    stop() { if (timer) clearInterval(timer); timer = null; },
+    stop() { if (startup) clearTimeout(startup); if (timer) clearInterval(timer); startup = timer = null; },
   };
 }

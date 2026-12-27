@@ -19,7 +19,7 @@
     '#alxAiFab:hover{transform:translateY(-2px);box-shadow:0 14px 34px rgba(0,0,0,.38);background:var(--accent,#175d51);color:var(--accentfg,#fff)}',
     '#alxAiFab .spark{font-size:15px;line-height:1}',
     '#alxAiFab .dot{width:8px;height:8px;border-radius:50%;background:#5cf0a0;box-shadow:0 0 0 3px rgba(92,240,160,.25)}',
-    '#alxAiPanel{position:fixed;inset-inline-end:18px;bottom:74px;z-index:102;width:min(460px,calc(100vw - 24px));height:min(720px,calc(100vh - 96px));display:flex;flex-direction:column;background:var(--surface,#fffef9);color:var(--text,#1f3c34);border:1px solid var(--line,#c9d7c9);border-radius:18px;overflow:hidden;box-shadow:0 28px 72px rgba(0,0,0,.45);direction:rtl;font-family:Vazirmatn,Atlas,Tahoma,sans-serif;font-size:13px;line-height:1.8}',
+    '#alxAiPanel{position:fixed;inset-inline-end:18px;bottom:74px;z-index:102;width:min(560px,calc(100vw - 24px));height:min(720px,calc(100vh - 96px));display:flex;flex-direction:column;background:var(--surface,#fffef9);color:var(--text,#1f3c34);border:1px solid var(--line,#c9d7c9);border-radius:18px;overflow:hidden;box-shadow:0 28px 72px rgba(0,0,0,.45);direction:rtl;font-family:Vazirmatn,Atlas,Tahoma,sans-serif;font-size:13px;line-height:1.8}',
     '#alxAiPanel[hidden]{display:none}',
     '#alxAiPanel.fs{inset:0!important;width:100vw!important;height:100vh!important;bottom:0!important;inset-inline-start:0!important;border-radius:0!important;max-width:none}',
     '#alxAiPanel .alx-opts{border-bottom:1px solid var(--line,#c9d7c9);background:var(--panel2,#edf2e7)}',
@@ -365,11 +365,12 @@
   panel.setAttribute('aria-label', 'دستیار هوشمند آلومینیوم');
   panel.innerHTML = [
     '<div class="aih">',
-          '  <div class="ttl"><b>✦ دستیار هوشمند آلومینیوم</b><small>تحلیل داده‌ها، توضیح شاخص و نقطهٔ نمودار، ترجمه و تحلیل خبر</small></div>',
+          '  <div class="ttl"><b>دستیار بازار آلومینیوم</b><small>شواهد بازار، پیش‌بینی و حاشیهٔ تبدیل</small></div>',
     '  <button type="button" id="alxAiNew" aria-label="گفتگوی جدید" title="گفتگوی جدید">+</button>',
     '  <button type="button" id="alxAiFs" aria-label="تمام‌صفحه" title="تمام‌صفحه"> ( ) </button>',
     '  <button type="button" id="alxAiClose" aria-label="بستن دستیار">✕</button>',
     '</div>',
+    '<div class="chips"><button type="button" data-ai-chip="forecast">پیش‌بینی لندن</button><button type="button" data-ai-chip="procurement">ریسک خرید</button><button type="button" data-ai-chip="sources">اعتبار داده</button></div>',
     '<details class="alx-opts" id="alxAiOpts">',
     '  <summary>گزینه‌ها و عملیات</summary>',
     '  <div class="alx-optlist">',
@@ -389,11 +390,12 @@
     '  </div>',
     '</details>',
     '<div id="alxAiMsgs" aria-live="polite"></div>',
+    '<div class="aif"><label for="alxAiMode">حالت پاسخ </label><select id="alxAiMode"><option value="agent">مستند به دادهٔ ترمینال</option><option value="chat">گفت‌وگوی مدل زبانی</option></select></div>',
     '<div class="aiin">',
-    '  <textarea id="alxAiInput" rows="1" placeholder="سؤال خود را بنویسید… (مثلاً: اثر افزایش قیمت آلومینا بر حاشیهٔ ذوب چقدر است؟)"></textarea>',
+    '  <textarea id="alxAiInput" rows="1" aria-label="پرسش از دستیار" placeholder="سؤال خود را بنویسید… (مثلاً: اثر افزایش قیمت آلومینا بر حاشیهٔ ذوب چقدر است؟)"></textarea>',
     '  <button type="button" id="alxAiSend">ارسال</button>',
     '</div>',
-    '<div class="aif">پاسخ‌ها تحلیل اطلاعاتی‌اند و توصیهٔ سرمایه‌گذاری نیستند.</div>'
+    '<div class="aif"><a href="/agent.html">میز عامل بازار و جزئیات شواهد</a></div>'
   ].join('\n');
   document.body.appendChild(panel);
 
@@ -421,10 +423,10 @@
   }
 
   function welcome() {
-    if (messages.length) return;
+    if (messages.length || msgsEl.childElementCount) return;
     addMessage(
       'assistant',
-      'سلام 👋 من دستیار هوشمند ترمینال آلومینیوم هستم. می‌توانم:\n- **روند بازار** را از داده‌های زندهٔ همین ترمینال تحلیل کنم (قیمت‌ها، تغییرات ۷ و ۳۰ روزه، منابع).\n- با دکمهٔ **✦ توضیح AI** روی هر ردیف شاخص یا **کلیک روی هر نقطهٔ نمودار**، آن شاخص یا نقطه را بر پایهٔ دادهٔ زنده توضیح دهم.\n- با دکمهٔ **خلاصهٔ تصویری بازار**، نمودار تغییرات کلیدی و نقشهٔ ذهنی محرک‌ها را هم‌زمان در یک پیام بسازم.\n- **خبرها را به فارسی ترجمه** کنم و پیامد آن‌ها را برای بازار توضیح دهم.\n- دربارهٔ **آلومینیوم، آلومینا، بوکسیت، انرژی، نرخ ارز و حاشیهٔ ذوب** پاسخ تخصصی بدهم.\n\nاز دکمه‌های بالا استفاده کنید یا سؤالتان را بنویسید.'
+      'دربارهٔ روند لندن و شانگهای، اعتبار پیش‌بینی، خبرهای مؤثر یا حاشیهٔ تبدیل بپرسید. در حالت مستند، دستیار قیمت‌ها و نتایج را از گزارش عامل می‌خواند.'
     );
   }
 
@@ -491,7 +493,7 @@
         b.title = 'پرسیدن این پرسش از دستیار';
         b.addEventListener('click', function () {
           if (busy) return;
-          runTask('chat', q, q);
+          runTask(panel.querySelector('#alxAiMode').value, q, q);
         });
         box.appendChild(b);
       })(String(list[i]));
@@ -509,7 +511,7 @@
     addMessage('user', label);
     var pending = addMessage('assistant', '', { pending: true });
     var payload = { task: task, prompt: prompt || '' };
-    if (task === 'chat') payload.history = history();
+    if (task === 'chat' || task === 'agent') payload.history = history().slice(0, -1);
     if (news) payload.news = news;
     if (extra) {
       for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k) && extra[k] !== undefined && extra[k] !== null) payload[k] = extra[k];
@@ -529,7 +531,7 @@
         if (painted) paint(painted, true);
       }, 60);
     }
-    apiStream(payload, onDelta)
+    (task === 'agent' ? api(payload) : apiStream(payload, onDelta))
       .then(function (j) {
         if (paintTimer) { clearTimeout(paintTimer); paintTimer = 0; }
         var reply = String(j.reply || painted || '').trim() || 'پاسخی دریافت نشد.';
@@ -557,7 +559,7 @@
     if (!text || busy) return;
     inputEl.value = '';
     inputEl.style.height = '';
-    runTask('chat', text, text);
+    runTask(panel.querySelector('#alxAiMode').value, text, text);
   });
   inputEl.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -580,8 +582,11 @@
       welcome();
       return;
     }
-    if (k === 'market') runTask('market', 'تحلیل یکپارچهٔ وضعیت بازار', '');
-    else if (k === 'news') runTask('news', 'خلاصه و تحلیل یکپارچهٔ آخرین خبرها', '');
+    if (k === 'forecast') runTask('agent', 'پیش‌بینی لندن', 'پیش‌بینی یک ماهه لندن');
+    else if (k === 'procurement') runTask('agent', 'ریسک خرید و تولید', 'ریسک خرید آلومینا و حاشیهٔ تبدیل در ایران');
+    else if (k === 'sources') runTask('agent', 'اعتبار داده‌ها', 'کیفیت داده و منابع بورس لندن و شانگهای');
+    else if (k === 'market') runTask('agent', 'تحلیل یکپارچهٔ وضعیت بازار', 'روند بازار لندن و شانگهای');
+    else if (k === 'news') runTask('agent', 'خلاصه و تحلیل آخرین خبرها', 'خبرها و رویدادهای مؤثر بازار');
     else if (k === 'summary') runVizSummary();
     else if (k === 'briefDay') runBrief('day');
     else if (k === 'briefWeek') runBrief('week');
@@ -593,7 +598,7 @@
     else if (k === 'flowchart') runFlowchart();
     else if (k === 'newsnetwork') runNewsNetwork();
     else if (k === 'data') {
-      runTask('chat', 'وضعیت داده‌های ترمینال', 'بر اساس داده‌های زنده، کدام شاخص‌ها داده دارند و کدام منابع بدون داده‌اند؟ برای هر شاخص فعال آخرین مقدار، تغییر ۷ و ۳۰ روزه و منبع را در یک جدول کوتاه بنویس و محدودیت‌های داده را توضیح بده.');
+      runTask('agent', 'وضعیت داده‌های ترمینال', 'بر اساس داده‌های زنده، کدام شاخص‌ها داده دارند و کدام منابع بدون داده‌اند؟ برای هر شاخص فعال آخرین مقدار، تغییر ۷ و ۳۰ روزه و منبع را در یک جدول کوتاه بنویس و محدودیت‌های داده را توضیح بده.');
     }
   });
 
@@ -2310,7 +2315,7 @@
     open: openPanel,
     close: closePanel,
     ask: function (prompt) { runTask('chat', String(prompt), String(prompt)); },
-    market: function () { runTask('market', 'تحلیل یکپارچهٔ وضعیت بازار', ''); },
+    market: function () { runTask('agent', 'تحلیل یکپارچهٔ وضعیت بازار', 'روند بازار لندن و شانگهای'); },
     news: function () { runTask('news', 'خلاصه و تحلیل یکپارچهٔ آخرین خبر‌ها', ''); },
     explainRow: function (key, id) { explainRow(key, '', id || ''); },
     explainPoint: function (key, date, id, win) { explainPoint(key, '', date, '', win || 30); },

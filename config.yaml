@@ -38,6 +38,9 @@ adapters:
     url: https://api.metalcharts.org/v1/prices
     map:
       ALI: LME_3M
+  sina_lme:
+    enabled: true
+    interval_seconds: 120
   shfe:
     enabled: true          # Sina Finance SHFE AL0/AO0 futures + Eastmoney AO_WARRANT (keyless)
     interval_seconds: 60
@@ -260,7 +263,7 @@ analysis:
     SHFE_AO: [SHFE_AL, AO_WARRANT, USDCNY]
     X_C3: [LME_STOCK, LME_3M]
   alerts: {enabled: true, cooldown_minutes: 120}
-  worker: {monte_carlo_paths: 1500, backtest_max_origins: 30, forecast_targets: [LME_CASH, LME_3M, SHFE_AO]}   # sites/ Worker CPU budget
+  worker: {monte_carlo_paths: 1500, backtest_max_origins: 30, forecast_targets: [LME_CASH, LME_3M, SHFE_AO, SHFE_AL, USDCNY]}   # sites/ Worker CPU budget
   causal_prior:               # sign + expected lag (days) + mechanism; validated against data, never assumed true
     - {from: GUINEA_SHIP, to: BAUX_CIF, sign: "-", lag_days: 10, mechanism: "افت حمل گینه → تنگی بوکسیت دریایی"}
     - {from: BAUX_CIF, to: SMM_AO, sign: "+", lag_days: 10, mechanism: "هزینهٔ بوکسیت → هزینهٔ پالایش → قیمت آلومینا"}
