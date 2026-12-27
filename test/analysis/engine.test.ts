@@ -25,6 +25,17 @@ function synthetic() {
   return memDS({ inst, hist, latest, news: [{ t: '2026-12-10T10:00:00Z', title: 'LME takes further action to calm squeezed aluminium market', src: 'TEST', url: '' }] });
 }
 
+test('fixed FOB report cites the three-month leg for sales only', () => {
+  const cfg = testCfg();
+  cfg.trader.buy_fob = { mode: 'fixed', fixed_usd_t: 410 };
+  const state = new InsightEngine(synthetic(), cfg).compute();
+  const rows = renderMarkdown(buildEvidence(state)).split('\n');
+  assert.match(rows.find(row => row.startsWith('| قیمت فروش برآوردی QP')) ?? '', /⟦LME_3M ·/);
+  const purchase = rows.find(row => row.startsWith('| قیمت خرید آلومینا FOB چین')) ?? '';
+  assert.match(purchase, /⟦AO_FOB_FIXED ·/);
+  assert.doesNotMatch(purchase, /⟦LME_3M ·/);
+});
+
 test('engine invariants on synthetic data', () => {
   const cfg = testCfg();
   cfg.backtest = { min_train: 150, step: 10, horizons: [5, 21], max_origins: 20 };

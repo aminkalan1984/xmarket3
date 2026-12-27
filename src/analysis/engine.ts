@@ -189,16 +189,22 @@ export class InsightEngine {
         const conf = confidence(cfg, { quality: v.w, disagreement: e.disagreement, regimeStable: regStable, breakFlag: !!stats?.breakFlag, skill: btRow && btRow.n >= 10 ? btRow.skill : null, nObs: s.length, nLayers: Object.values(e.layers).filter(Boolean).length });
         const probUp = e.mode === 'log' ? 1 - normCdfSafe((Math.log(e.spot) - e.center) / e.sigma) : 1 - normCdfSafe((e.spot - e.center) / e.sigma);
         forecasts.push({ id, unit: v.unit, h: hz.h, horizon: hz.label, origin: lastDate, spot: e.spot, p10, p50, p90, layers: e.layers as ForecastPoint['layers'], confidence: conf, probUp });
-        if (!this.store.exists(lastDate, id, hz.h)) {
-          this.store.save({ made_at: new Date().toISOString(), origin: lastDate, target_id: id, h: hz.h, target_date: addTradingDays(lastDate, hz.h), p10, p50, p90, spot: e.spot });
+        const targetDate = addTradingDays(lastDate, hz.h);
+        if (asOf < targetDate && Date.parse(asOf) - Date.parse(lastDate) <= 5 * 864e5 &&
+            p10 < p50 && p50 < p90 && [p10, p50, p90].every(Number.isFinite) &&
+            !['STALE', 'SNAP', 'MIS', 'NA'].includes(v.fresh) && !v.div?.length &&
+            !this.store.exists(lastDate, id, hz.h)) {
+          this.store.save({ made_at: new Date(now).toISOString(), origin: lastDate, target_id: id, h: hz.h, target_date: targetDate, p10, p50, p90, spot: e.spot });
         }
       }
     }
     // score matured forecasts
     for (const f of this.store.pending(asOf)) {
-      const s = sig.get(f.target_id) ? sig.get(f.target_id)!.history.map(([date, v]) => ({ date, v })) : da.hist(f.target_id);
-      const real = s.filter((p) => p.date <= f.target_date).pop();
-      if (real && real.date >= addTradingDays(f.target_date, -2)) this.store.score(f.rowid, real.v, real.date);
+      if (f.made_at.slice(0, 10) >= f.target_date || f.target_date >= asOf) continue;
+      const id = f.target_id.replace(/^SCEN:/, '');
+      const s = sig.get(id)?.history.map(([date, v]) => ({ date, v })) ?? da.hist(id);
+      const real = s.find(p => p.date === f.target_date);
+      if (real) this.store.score(f.rowid, real.v, real.date);
     }
 
     // ---- Monte-Carlo (joint) → scenarios + trader margin distribution
@@ -236,7 +242,7 @@ export class InsightEngine {
             sc.scenarios.filter((x) => x.band[0] >= cfg.scenario_sigma_bands.inner).reduce((s, x) => s + x.probability, 0),
           ];
           const tq = q3(mc.terminal(0, hS));
-          if (!this.store.exists(last.date, `SCEN:${sellId}`, hS)) this.store.save({ made_at: new Date().toISOString(), origin: last.date, target_id: `SCEN:${sellId}`, h: hS, target_date: addTradingDays(last.date, hS), ...tq, spot: last.v, probs, lr_sigma: sc.lrSigma });
+          if (addTradingDays(last.date, hS) > asOf && Date.parse(asOf) - Date.parse(last.date) <= 5 * 864e5 && !this.store.exists(last.date, `SCEN:${sellId}`, hS)) this.store.save({ made_at: new Date().toISOString(), origin: last.date, target_id: `SCEN:${sellId}`, h: hS, target_date: addTradingDays(last.date, hS), ...tq, spot: last.v, probs, lr_sigma: sc.lrSigma });
         }
         for (const hz of cfg.horizons.filter((x) => x.h <= hS)) {
           const L = mc.terminal(0, hz.h); const A = mc.terminal(1, hz.h); const F = mc.terminal(2, hz.h);

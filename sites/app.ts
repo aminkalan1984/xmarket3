@@ -1,3 +1,6 @@
+import { MarketAgent } from '../src/analysis/agent.ts';
+import { agentAnswer } from '../src/analysis/assistant.ts';
+import { compareOffers } from '../src/analysis/procurement.ts';
 // Worker entrypoint for the deployed terminal.
 // Serves the static dashboard plus the gateway's REST API, backed by on-demand feed pulls.
 
@@ -67,6 +70,12 @@ function getInsight() {
   if (w.forecast_targets) base.forecast_targets = w.forecast_targets;
   base.alerts = { ...base.alerts, enabled: false }; // no outbound webhooks from the public Worker
   return (insight = { engine: new InsightEngine(hubDataSource(getHub()), base, new MemoryForecastStore()), cfg: base });
+}
+
+const agent = new MarketAgent();
+function agentReport() {
+  const { engine, cfg } = getInsight();
+  return engine && cfg ? agent.cycle(engine, cfg, hubDataSource(getHub())) : null;
 }
 
 function aiSectionContext(): string {
@@ -1187,6 +1196,18 @@ export default {
           });
         }
 
+        if (route === 'agent/state' && request.method === 'GET') {
+          await refresh(env);
+          const report = agentReport();
+          return report ? json({ ...report, adapters: statusMap(), runtime: 'worker' })
+            : json({ detail: 'موتور تحلیل غیرفعال است.' }, 503);
+        }
+
+        if (route === 'agent/offers' && request.method === 'POST') {
+          try { return json(compareOffers(await request.json())); }
+          catch (error) { return json({ detail: (error as Error).message }, 422); }
+        }
+
         if (route.startsWith('analysis/')) {
           await refresh(env);
           const ins = getInsight();
@@ -1204,6 +1225,11 @@ export default {
 
         if (route === 'ai/chat' && request.method === 'POST') {
           const body = (await request.json().catch(() => ({}))) as AiRequest;
+          if (body?.task === 'agent') {
+            await refresh(env);
+            const report = agentReport();
+            return report ? json(await agentAnswer(body, report, env)) : json({ ok: false, error: 'موتور تحلیل غیرفعال است.' }, 503);
+          }
           const out = await aiChat(env, body as never);
           if (out.stream) return out.stream;
           return json(out.body, out.status);

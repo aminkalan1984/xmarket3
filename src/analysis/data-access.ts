@@ -4,6 +4,8 @@ import type { AnalysisConfig } from './config.ts';
 import { bestQuote, exchangeOf, pointInTime, tradeDate } from './quality.ts';
 import type { DailyPoint, DataSource, InstrumentMeta, Traced } from './types.ts';
 
+export const ANALYSIS_HISTORY_DAYS = 1200;
+
 export class DataAccess {
   private histCache = new Map<string, DailyPoint[]>();
 
@@ -25,7 +27,7 @@ export class DataAccess {
   }
 
   /** Daily history keyed by trading date; SIM never enters; PIT-filtered in backtests. */
-  hist(id: string, days = 1200): DailyPoint[] {
+  hist(id: string, days = ANALYSIS_HISTORY_DAYS): DailyPoint[] {
     const key = `${id}|${days}`;
     const c = this.histCache.get(key);
     if (c) return c;
@@ -33,7 +35,8 @@ export class DataAccess {
       .history(id, days)
       .filter((p) => Number.isFinite(p.v) && !String(p.src).toUpperCase().startsWith('SIM'))
       .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-    if (this.asOfDate) s = pointInTime(s, this.asOfDate, this.cfg.publication_lag_days?.[id] ?? 0);
+    const cutoff = this.asOfDate ?? new Date(this.nowMs()).toISOString().slice(0, 10);
+    s = pointInTime(s, cutoff, this.cfg.publication_lag_days?.[id] ?? 0);
     this.histCache.set(key, s);
     return s;
   }
@@ -45,7 +48,7 @@ export class DataAccess {
       const h = this.hist(id);
       const p = h[h.length - 1];
       if (!p) return null;
-      return { id, v: p.v, unit: String(meta?.unit || ''), ts: `${p.date}T16:00:00Z`, src: p.src, fresh: 'EOD', w: this.cfg.quality_weights.EOD ?? 1, label: 'fact' };
+      return { id, v: p.v, unit: String(meta?.unit || ''), ts: `${p.date}T00:00:00Z`, src: p.src, fresh: 'EOD', w: this.cfg.quality_weights.EOD ?? 1, label: 'fact' };
     }
     const t = bestQuote(id, this.ds.latest(id), meta, this.nowMs(), this.cfg);
     if (!t) {
@@ -53,7 +56,7 @@ export class DataAccess {
       const h = this.hist(id);
       const p = h[h.length - 1];
       if (!p) return null;
-      const q = { id, v: p.v, ts: `${p.date}T16:00:00Z`, src: p.src, cad: 'd' };
+      const q = { id, v: p.v, ts: `${p.date}T00:00:00Z`, src: p.src, cad: 'd' };
       return bestQuote(id, [q], meta, this.nowMs(), this.cfg);
     }
     return t;

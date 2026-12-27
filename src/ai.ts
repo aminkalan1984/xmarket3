@@ -106,6 +106,7 @@ async function callResponses(
 ): Promise<StreamOutcome> {
   const r = await fetch(`${base}/responses`, {
     method: 'POST',
+    signal: AbortSignal.timeout(25000),
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ model, input, max_output_tokens: maxTokens, stream: true }),
   });

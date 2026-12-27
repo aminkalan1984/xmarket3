@@ -40,6 +40,10 @@
         "ALI": "LME_3M"
       }
     },
+    "sina_lme": {
+      "enabled": true,
+      "interval_seconds": 120
+    },
     "shfe": {
       "enabled": true,
       "interval_seconds": 60
@@ -844,7 +848,9 @@
       "forecast_targets": [
         "LME_CASH",
         "LME_3M",
-        "SHFE_AO"
+        "SHFE_AO",
+        "SHFE_AL",
+        "USDCNY"
       ]
     },
     "causal_prior": [

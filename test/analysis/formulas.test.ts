@@ -34,6 +34,15 @@ test('SHFE trading date: night session belongs to next trading day', () => {
   assert.equal(tradeDate('LME', '2026-12-11T16:00:00Z'), '2026-12-11');
 });
 
+test('date-only London settlement stays current through the fourth calendar day', () => {
+  const cfg = testCfg();
+  const friday = q('LME_CASH', 2500, '2026-05-22T00:00:00Z', 'WESTMETALL');
+  const tuesday = Date.parse('2026-05-26T12:00:00Z');
+  assert.equal(classify(friday, undefined, tuesday, cfg), 'EOD');
+  assert.equal(classify(friday, undefined, Date.parse('2026-05-27T00:00:00Z'), cfg), 'STALE');
+  assert.equal(classify({ ...friday, cad: 'rt' }, undefined, tuesday, cfg), 'STALE');
+});
+
 test('quality gate: SIM never selected, SNAP down-weighted, DIV flagged', () => {
   const cfg = testCfg();
   const meta = { id: 'LME_3M', unit: 'USD/t', freq: 'rt' };
@@ -101,6 +110,25 @@ test('MIS: inputs too far apart are flagged, not silently combined (P3)', () => 
   const ds = memDS({ inst: inst([['LME_CANCEL', 't'], ['LME_STOCK', 't']]), latest: { LME_CANCEL: [q('LME_CANCEL', 22125, '2026-11-16T16:00:00Z')], LME_STOCK: [q('LME_STOCK', 209425)] } });
   const r = new SignalEngine(new DataAccess(ds, cfg), cfg).run(SIGNALS);
   assert.equal(r.get('X_CWR')!.value!.fresh, 'MIS');
+});
+
+test('M+1 requires a current aligned curve and retains explicit sale overrides', () => {
+  const cfg = testCfg();
+  cfg.trader.buy_fob = { mode: 'fixed', fixed_usd_t: 410 };
+  const price = (threeMonth: ReturnType<typeof q>[], overrides = {}) => {
+    const ds = memDS({ inst: {}, latest: { LME_CASH: [q('LME_CASH', 2500, NOW)], LME_3M: threeMonth } });
+    return traderMargin(new DataAccess(ds, cfg), cfg, overrides);
+  };
+  for (const quotes of [[], [q('LME_3M', 2600)], [q('LME_3M', 2600, NOW, 'SNAPSHOT')]]) {
+    const margin = price(quotes);
+    assert.equal(margin.sellPrice, null);
+    assert.equal(margin.grossSpread, null);
+    assert.ok(margin.missing.some(m => m.id === 'LME_3M'));
+  }
+  assert.equal(price([], { sell: 2530 }).sellPrice, 2530);
+  const valid = price([q('LME_3M', 2600, NOW)]);
+  assert.ok(valid.sellPrice! > 2500 && valid.sellPrice! < 2600);
+  assert.ok(valid.inputs.some(q => q.id === 'LME_3M'));
 });
 
 test('E: trader margin and greeks (hand calc)', () => {

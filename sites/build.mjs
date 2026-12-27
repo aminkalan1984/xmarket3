@@ -438,7 +438,7 @@ writeFileSync(`${ROOT}sites/public/Aluminium-Terminal-Live-FA.html`, dashboard);
 copyFileSync(`${ROOT}public/live-graph.js`, `${ROOT}sites/public/live-graph.js`);
 copyFileSync(`${ROOT}public/ai-assistant.js`, `${ROOT}sites/public/ai-assistant.js`);
 copyFileSync(`${ROOT}public/analysis-tab.js`, `${ROOT}sites/public/analysis-tab.js`);
-for (const f of ['Vazirmatn.woff2', 'favicon.ico']) {
+for (const f of ['Vazirmatn.woff2', 'favicon.ico', 'agent.html', 'agent.css', 'agent.js', 'terminal-refresh.css']) {
   if (existsSync(`${ROOT}public/${f}`)) copyFileSync(`${ROOT}public/${f}`, `${ROOT}sites/public/${f}`);
 }
 copyFileSync(`${ROOT}node_modules/cytoscape/dist/cytoscape.min.js`, `${ROOT}sites/public/vendor/cytoscape.min.js`);

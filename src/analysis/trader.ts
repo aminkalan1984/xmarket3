@@ -43,6 +43,7 @@ export interface TraderMargin {
   qp: { sell: string; buy: string };
   alpha: number | null;
   sellPrice: number | null;
+  sellCurve: Traced | null; // three-month leg of the M+1 estimate
   aluminaUsd: number | null; // FOB USD/t alumina
   aluminaDelivered: number | null;
   grossSpread: number | null;
@@ -115,17 +116,25 @@ export function traderMargin(da: DataAccess, cfg: AnalysisConfig, overrides: Rec
   if (needFx && vat === null) missing.push({ id: 'cn_vat', reason: 'پارامتر لازم (فقط برای تبدیل قیمت یوانی)' });
   const res: TraderMargin = {
     ok: false, missing, partial, sellRef: T.sell_ref, buyRef: model ? (model.mode === 'fixed' ? 'AO_FOB_FIXED' : (model.ref as string)) : T.buy_ref, buyModel: model,
-    qp: { sell: T.sell_qp, buy: T.buy_qp }, alpha, sellPrice: null, aluminaUsd: null, aluminaDelivered: null, grossSpread: null, costs: {}, netSpread: null,
+    qp: { sell: T.sell_qp, buy: T.buy_qp }, alpha, sellPrice: null, sellCurve: null, aluminaUsd: null, aluminaDelivered: null, grossSpread: null, costs: {}, netSpread: null,
     greeks: null, risk: null, inputs: [sell, buy, needFx ? fx : null].filter(Boolean) as Traced[], history: [], decomp: [], financeRatePct: null,
   };
   if (missing.length || !sell || !model || !buy || alpha === null) return res;
   const V = vat ?? 0;
   const FX = fx?.v ?? NaN;
 
-  // sell price for the QP: M+1 average ≈ forward at mid of next month (log-interpolated cash→3M) — else spot mark
-  const c3 = da.val('LME_3M');
+  // Estimate M+1 at the middle of next month only with a usable pair of quotes.
   let sellPrice = isNum(overrides.sell) ? overrides.sell : sell.v;
-  if (!isNum(overrides.sell) && T.sell_qp === 'M+1_avg' && c3 && Math.abs(Date.parse(c3.ts) - Date.parse(sell.ts)) < 3 * 864e5) {
+  if (!isNum(overrides.sell) && T.sell_qp === 'M+1_avg') {
+    const c3 = da.val('LME_3M');
+    const usable = (q: Traced) => q.v > 0 && !q.div?.length && ['EOD', 'LIVE', 'DLY', 'LAST'].includes(q.fresh);
+    if (!usable(sell)) missing.push({ id: T.sell_ref, reason: 'مظنهٔ فروش برای برآورد ماه بعد معتبر نیست' });
+    if (!c3 || !usable(c3) || Math.abs(Date.parse(c3.ts) - Date.parse(sell.ts)) >= 3 * 864e5) {
+      missing.push({ id: 'LME_3M', reason: 'برآورد ماه بعد به مظنهٔ سه‌ماههٔ معتبر و هم‌زمان نیاز دارد' });
+    }
+    if (!c3 || missing.length) return res;
+    res.sellCurve = c3;
+    res.inputs.push(c3);
     const now = new Date(da.nowMs());
     const mid = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 15);
     const w = Math.min(1, Math.max(0, ((mid - now.getTime()) / 864e5) * (252 / 365)) / 63);

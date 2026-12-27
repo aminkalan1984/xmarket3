@@ -1,3 +1,6 @@
+import { agentAnswer } from './src/analysis/assistant.ts';
+import { compareOffers } from './src/analysis/procurement.ts';
+import { hubDataSource } from './src/analysis/http.ts';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -165,6 +168,10 @@ export function createGatewayServer(cfg: GatewayConfig) {
   app.get('/analysis-tab.js', (_req, res) => {
     res.type('application/javascript').sendFile(analysisTabPath);
   });
+
+  for (const asset of ['agent.html', 'agent.css', 'agent.js', 'terminal-refresh.css', 'Vazirmatn.woff2', 'favicon.ico']) {
+    app.get('/' + asset, (_req, res) => res.sendFile(path.join(__dirname, 'public', asset)));
+  }
 
   // ALX Insight Engine (additive: /api/analysis/* + WS type "analysis")
   const analysis = attachAnalysis(app, hub, cfg);
@@ -623,6 +630,20 @@ export function createGatewayServer(cfg: GatewayConfig) {
     ALX_JARVIS_BASE_URL: process.env.ALX_JARVIS_BASE_URL || cfg.env?.ALX_JARVIS_BASE_URL,
   });
 
+  const agentReport = () => {
+    if (!analysis.engine || !analysis.cfg) return null;
+    return analysis.agent.cycle(analysis.engine, analysis.cfg, hubDataSource(hub), text => { void hub.alerts.notify(text); });
+  };
+  app.get('/api/agent/state', (_req, res) => {
+    const report = agentReport();
+    res.set('Cache-Control', 'no-store').status(report ? 200 : 503).json(report
+      ? { ...report, adapters: hub.status(), runtime: 'node' } : { detail: 'موتور تحلیل غیرفعال است.' });
+  });
+  app.post('/api/agent/offers', (req, res) => {
+    try { res.json(compareOffers(req.body)); }
+    catch (error) { res.status(422).json({ detail: (error as Error).message }); }
+  });
+
   const aiGatewayContext = (): { market: string; news: string; rows: Array<Record<string, unknown>> } => {
     const snap = hub.snapshot() as unknown as Record<string, Record<string, { v?: number; ts?: string; src?: string }>>;
     const rows: Array<Record<string, unknown>> = [];
@@ -940,6 +961,13 @@ export function createGatewayServer(cfg: GatewayConfig) {
   app.post('/api/ai/chat', async (req, res) => {
     const body = (req.body || {}) as AiRequest;
     const rawTask = String(body.task || 'chat').toLowerCase();
+    if (rawTask === 'agent') {
+      const report = agentReport();
+      if (!report) { res.status(503).json({ ok: false, error: 'موتور تحلیل غیرفعال است.' }); return; }
+      // The report is kept on the gateway. The optional model receives only the question.
+      res.json(await agentAnswer(body, report, aiEnv()));
+      return;
+    }
     if (rawTask === 'chart' || rawTask === 'mindmap') {
       const viz = await aiVizChat(body, rawTask);
       res.status(viz.status).json(viz.body);
@@ -1089,6 +1117,7 @@ export function createGatewayServer(cfg: GatewayConfig) {
     try {
       persistence = await attachSqlite(hub, cfg, __dirname);
       if (persistence.forecastStore) analysis.setStore(persistence.forecastStore);
+      if (persistence.agentJournal) analysis.agent.restore(persistence.agentJournal);
     } catch (e) {
       hub.note('err', `sqlite init failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1122,7 +1151,7 @@ export function createGatewayServer(cfg: GatewayConfig) {
 const configPath = process.env.ALX_CONFIG || path.join(__dirname, 'config.yaml');
 const cfg = loadConfig(configPath);
 const port = Number(process.env.PORT) || 3000;
-const host = '0.0.0.0';
+const host = process.env.ALX_HOST || cfg.server?.host || '127.0.0.1';
 
 const gw = createGatewayServer(cfg);
 gw.server.listen(port, host, () => {

@@ -29,7 +29,9 @@ export function classify(q: QuoteLike, meta: InstrumentMeta | undefined, nowMs: 
   if (!Number.isFinite(tsMs)) return 'NA';
   const cad = q.cad || meta?.freq || 'd';
   const freshDays = cfg.freshness_days[cad] ?? cfg.freshness_days[meta?.freq || 'd'] ?? 4;
-  const age = nowMs - tsMs;
+  // Westmetall publishes a settlement date without a time. Count complete UTC dates.
+  const dateOnly = s === 'WESTMETALL' && cad === 'd' && tsMs % DAY_MS === 0;
+  const age = dateOnly ? Math.floor((nowMs - tsMs) / DAY_MS) * DAY_MS : nowMs - tsMs;
   if (age > freshDays * DAY_MS) {
     if (cad === 'rt' && marketOpen !== true && age <= 4 * DAY_MS) return 'LAST';
     return 'STALE';
@@ -58,7 +60,8 @@ export function bestQuote(id: string, quotes: QuoteLike[], meta: InstrumentMeta 
   const tol = meta?.freq === 'rt' ? cfg.div_tolerance_pct.rt : cfg.div_tolerance_pct.d;
   const bt = Date.parse(best.q.ts);
   const div = graded
-    .filter((g) => g !== best && srcBase(g.q.src) !== 'SNAPSHOT' && Math.abs(Date.parse(g.q.ts) - bt) <= DAY_MS)
+    .filter((g) => g !== best && srcBase(g.q.src) !== srcBase(best.q.src) &&
+      (g.q.cad === 'rt') === (best.q.cad === 'rt') && srcBase(g.q.src) !== 'SNAPSHOT' && Math.abs(Date.parse(g.q.ts) - bt) <= DAY_MS)
     .filter((g) => (Math.abs(g.q.v - best.q.v) / Math.max(1e-9, Math.abs(best.q.v))) * 100 > tol)
     .map((g) => ({ src: g.q.src, v: g.q.v, ts: g.q.ts }));
   return {

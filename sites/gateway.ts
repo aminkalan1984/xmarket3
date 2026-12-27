@@ -1,3 +1,5 @@
+import { pullLondon, pullShanghai } from '../src/exchanges.ts';
+import { ANALYSIS_HISTORY_DAYS } from '../src/analysis/data-access.ts';
 // On-demand data layer for the deployed terminal.
 //
 // The Node gateway (`server.ts`) keeps adapters running in the background forever. A Worker
@@ -108,26 +110,11 @@ async function guarded(name: string, ttlMs: number, fn: () => Promise<void>): Pr
 }
 
 // --------------------------------------------------------------------------- Westmetall (LME cash / 3M / stock)
-const WESTMETALL_URL = 'https://www.westmetall.com/en/markdaten.php?action=table&field=LME_Al_cash';
-
+let londonDaily: WestmetallAdapter | undefined;
 async function pullWestmetall(): Promise<void> {
-  const hub = getHub();
-  const r = await fetch(WESTMETALL_URL, { headers: UA, signal: AbortSignal.timeout(20000) });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const rows = WestmetallAdapter.parse(await r.text());
-  if (rows.length === 0) throw new Error('no rows parsed — page layout may have changed');
-  await hub.publishHistory('LME_CASH', 'WESTMETALL', rows.map((x) => [x[0], x[1]]));
-  await hub.publishHistory('LME_3M', 'WESTMETALL', rows.map((x) => [x[0], x[2]]));
-  await hub.publishHistory('LME_STOCK', 'WESTMETALL', rows.map((x) => [x[0], x[3]]));
-  const [d, cash, m3, stk] = rows[rows.length - 1];
-  for (const [iid, v] of [
-    ['LME_CASH', cash],
-    ['LME_3M', m3],
-    ['LME_STOCK', stk],
-  ] as const) {
-    await hub.publish({ id: iid, v, ts: d, cad: 'd', src: 'WESTMETALL', note: 'Westmetall table' });
-  }
-  mark('westmetall', 'ok', `${rows.length} rows · last ${d}`, rows.length);
+  const adapter = londonDaily ??= new WestmetallAdapter(getHub(), cfg.adapters?.westmetall);
+  await adapter.refresh();
+  mark('westmetall', 'ok', adapter.msg, adapter.count);
 }
 
 // --------------------------------------------------------------------------- ECB reference rates + history
@@ -259,27 +246,6 @@ async function pullYahoo(): Promise<void> {
 }
 
 // --------------------------------------------------------------------------- SHFE (Sina futures + Eastmoney warrants)
-const SHFE_HEADERS = { ...UA, Referer: 'https://finance.sina.com.cn' };
-
-async function shfeKLine(sym: string): Promise<Array<[string, number]>> {
-  const r = await fetch(
-    `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_${sym}=/InnerFuturesNewService.getDailyKLine?symbol=${encodeURIComponent(sym)}`,
-    { headers: SHFE_HEADERS, signal: AbortSignal.timeout(12000) },
-  );
-  if (!r.ok) return [];
-  const txt = await r.text();
-  const start = txt.indexOf('[');
-  const end = txt.lastIndexOf(']');
-  if (start < 0 || end <= start) return [];
-  const arr = JSON.parse(txt.slice(start, end + 1)) as Array<{ d?: string; c?: string | number }>;
-  const pts: Array<[string, number]> = [];
-  for (const row of arr.slice(-400)) {
-    const v = Number(row.c);
-    if (row.d && /^\d{4}-\d{2}-\d{2}/.test(row.d) && Number.isFinite(v) && v > 0) pts.push([row.d.slice(0, 10), v]);
-  }
-  return pts;
-}
-
 // Eastmoney warehouse-receipt (on-warrant) series for a SHFE contract code.
 async function shfeWarrant(code: string, iid: string, first: boolean, label: string): Promise<number> {
   const hub = getHub();
@@ -317,103 +283,16 @@ async function shfeWarrant(code: string, iid: string, first: boolean, label: str
 }
 
 async function pullShfe(): Promise<void> {
-  const hub = getHub();
-  const s = sourceState('shfe');
-  const first = !s.histDone;
-  let updated = 0;
-  // Always refresh the daily K-line history: the Worker is not always running, so pulling only on
-  // the first run leaves holes in the 7-day and 30-day windows.
-  {
-    const [alHist, aoHist] = await Promise.all([shfeKLine('AL0').catch(() => []), shfeKLine('AO0').catch(() => [])]);
-    if (alHist.length > 0) await hub.publishHistory('SHFE_AL', 'SHFE', alHist);
-    if (aoHist.length > 0) await hub.publishHistory('SHFE_AO', 'SHFE', aoHist);
-  }
-
-  const r = await fetch('https://hq.sinajs.cn/list=nf_AL0,nf_AO0', { headers: SHFE_HEADERS, signal: AbortSignal.timeout(12000) });
-  if (!r.ok) throw new Error(`Sina HTTP ${r.status}`);
-  const text = await r.text();
-  const map: Record<string, string> = { nf_AL0: 'SHFE_AL', nf_AO0: 'SHFE_AO' };
-  const numOrUndef = (v: string | undefined) => {
-    const n = Number(v);
-    return Number.isFinite(n) && n > 0 ? n : undefined;
-  };
-  for (const line of text.split(/\r?\n/)) {
-    const m = /hq_str_(nf_\w+)="([^"]*)"/.exec(line);
-    if (!m || !map[m[1]]) continue;
-    const iid = map[m[1]];
-    const f = m[2].split(',');
-    const last = Number(f[8]);
-    if (!Number.isFinite(last) || last <= 0) continue;
-    let tsEpoch = utcnow();
-    const hhmmss = (f[1] || '').trim();
-    const dStr = (f[17] || '').trim();
-    if (/^\d{6}$/.test(hhmmss) && /^\d{4}-\d{2}-\d{2}$/.test(dStr)) {
-      const ms = Date.parse(`${dStr}T${hhmmss.slice(0, 2)}:${hhmmss.slice(2, 4)}:${hhmmss.slice(4, 6)}+08:00`);
-      if (Number.isFinite(ms)) tsEpoch = Math.min(ms / 1000, utcnow());
-    }
-    await hub.publish({
-      id: iid,
-      v: last,
-      ts: tsEpoch,
-      open: numOrUndef(f[2]),
-      high: numOrUndef(f[3]),
-      low: numOrUndef(f[4]),
-      bid: numOrUndef(f[6]),
-      ask: numOrUndef(f[7]),
-      prev: numOrUndef(f[10]),
-      cad: 'rt',
-      src: 'SHFE',
-      note: `Sina SHFE ${m[1].replace('nf_', '')}`,
-    });
-    updated++;
-  }
-
-  // On-warrant inventories: alumina (AO) and primary aluminium (AL), daily
-  updated += await shfeWarrant('AO', 'AO_WARRANT', true, 'SHFE Alumina On-Warrant Inventory (Eastmoney)').catch(() => 0);
-  updated += await shfeWarrant('AL', 'SHFE_STOCK', true, 'SHFE Aluminium On-Warrant Inventory (Eastmoney)').catch(() => 0);
-
-  s.histDone = true;
-  mark('shfe', 'ok', `${updated} SHFE series updated`, updated);
+  const result = await pullShanghai(getHub(), true);
+  await Promise.all([
+    shfeWarrant('AO', 'AO_WARRANT', true, 'SHFE Alumina On-Warrant Inventory (Eastmoney)').catch(() => 0),
+    shfeWarrant('AL', 'SHFE_STOCK', true, 'SHFE Aluminium On-Warrant Inventory (Eastmoney)').catch(() => 0),
+  ]);
+  mark('shfe', result.count === 2 ? 'ok' : 'err', result.msg, result.count);
 }
 
-// --------------------------------------------------------------------------- Sina LME aluminium (keyless, ~15-min delayed)
-// hq.sinajs.cn list=hf_AHD → "last,,bid,ask,high,low,time,prevSettle,open,...,date,name,volume"
 async function pullSinaLme(): Promise<void> {
-  const hub = getHub();
-  const r = await fetch('https://hq.sinajs.cn/list=hf_AHD', { headers: SHFE_HEADERS, signal: AbortSignal.timeout(12000) });
-  if (!r.ok) throw new Error(`Sina HTTP ${r.status}`);
-  const m = /hq_str_hf_AHD="([^"]*)"/.exec(await r.text());
-  if (!m || !m[1]) throw new Error('empty hf_AHD payload');
-  const f = m[1].split(',');
-  const numOr = (i: number) => {
-    const v = Number(f[i]);
-    return Number.isFinite(v) && v > 0 ? v : undefined;
-  };
-  const last = numOr(0);
-  if (last === undefined) throw new Error('missing LME aluminium last price');
-  const dStr = (f[12] || '').trim();
-  const tStr = (f[6] || '').trim();
-  let ts: string | number = utcnow();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(dStr) && /^\d{2}:\d{2}:\d{2}$/.test(tStr)) {
-    const ms = Date.parse(`${dStr}T${tStr}+08:00`);
-    if (Number.isFinite(ms)) ts = Math.min(ms / 1000, utcnow());
-  }
-  await hub.publish({
-    id: 'LME_3M',
-    v: last,
-    ts,
-    bid: numOr(2),
-    ask: numOr(3),
-    high: numOr(4),
-    low: numOr(5),
-    open: numOr(8),
-    prev: numOr(7),
-    cad: 'rt',
-    delayed: true,
-    src: 'SINA',
-    note: 'Sina LME aluminium (hf_AHD, ~15-min delayed)',
-  });
-  mark('sina_lme', 'ok', `LME Al ${last} · ${dStr} ${tStr}`, 1);
+  mark('sina_lme', 'ok', await pullLondon(getHub()), 1);
 }
 
 // --------------------------------------------------------------------------- US Treasury daily yield curve (10Y) + history
@@ -759,11 +638,11 @@ const SOURCES: SourceDef[] = [
   { name: 'westmetall', ttl: 15 * 60_000, pull: pullWestmetall },
   { name: 'sina_lme', ttl: 60_000, pull: pullSinaLme },
   { name: 'shfe', ttl: 2 * 60_000, pull: pullShfe },
+  { name: 'ecb', ttl: 30 * 60_000, pull: pullFrankfurter },
   { name: 'tgju', ttl: 10 * 60_000, pull: pullTgju },
   { name: 'treasury', ttl: 30 * 60_000, pull: pullTreasury },
   { name: 'fedrate', ttl: 30 * 60_000, pull: pullFedRate },
   { name: 'cnbc', ttl: 30 * 60_000, pull: pullBdi },
-  { name: 'ecb', ttl: 30 * 60_000, pull: pullFrankfurter },
   { name: 'yahoo', ttl: 3 * 60_000, pull: pullYahoo },
   { name: 'rss', ttl: 10 * 60_000, pull: pullRss },
   { name: 'financialnews', ttl: 10 * 60_000, pull: pullNews },
@@ -812,7 +691,7 @@ function d1(env: unknown): D1Like | null {
   return ((env as { DB?: D1Like } | null | undefined)?.DB as D1Like | undefined) ?? null;
 }
 const COST: Record<string, number> = {
-  westmetall: 1,
+  westmetall: 2,
   sina_lme: 1,
   shfe: 6,
   treasury: 1,
@@ -949,7 +828,7 @@ function serializeState(): CacheDoc {
   }
   const history: CacheDoc['history'] = {};
   for (const id of hub.store.idsWithHistory()) {
-    const pts = hub.store.history(id, 400);
+    const pts = hub.store.history(id, ANALYSIS_HISTORY_DAYS, src => src === 'SINA');
     if (pts.length === 0) continue;
     history[id] = { src: pts[pts.length - 1][2] || 'GATEWAY', points: pts.map((p) => [p[0], p[1]]) };
   }

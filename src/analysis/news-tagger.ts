@@ -46,7 +46,7 @@ export function tagNews(items: NewsLike[], cfg: AnalysisConfig, da: DataAccess, 
   const out: TaggedEvent[] = [];
   for (const n of items) {
     const ms = Date.parse(n.t);
-    if (!Number.isFinite(ms)) continue;
+    if (!Number.isFinite(ms) || ms > da.nowMs()) continue;
     const date = new Date(ms).toISOString().slice(0, 10);
     if (date < cutoff) continue;
     const key = n.title.toLowerCase().slice(0, 70);
