@@ -29,7 +29,9 @@ export function classify(q: QuoteLike, meta: InstrumentMeta | undefined, nowMs: 
   if (!Number.isFinite(tsMs)) return 'NA';
   const cad = q.cad || meta?.freq || 'd';
   const freshDays = cfg.freshness_days[cad] ?? cfg.freshness_days[meta?.freq || 'd'] ?? 4;
-  const age = nowMs - tsMs;
+  // Westmetall publishes a settlement date without a time. Count complete UTC dates.
+  const dateOnly = s === 'WESTMETALL' && cad === 'd' && tsMs % DAY_MS === 0;
+  const age = dateOnly ? Math.floor((nowMs - tsMs) / DAY_MS) * DAY_MS : nowMs - tsMs;
   if (age > freshDays * DAY_MS) {
     if (cad === 'rt' && marketOpen !== true && age <= 4 * DAY_MS) return 'LAST';
     return 'STALE';

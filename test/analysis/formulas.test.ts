@@ -34,6 +34,15 @@ test('SHFE trading date: night session belongs to next trading day', () => {
   assert.equal(tradeDate('LME', '2026-12-11T16:00:00Z'), '2026-12-11');
 });
 
+test('date-only London settlement stays current through the fourth calendar day', () => {
+  const cfg = testCfg();
+  const friday = q('LME_CASH', 2500, '2026-05-22T00:00:00Z', 'WESTMETALL');
+  const tuesday = Date.parse('2026-05-26T12:00:00Z');
+  assert.equal(classify(friday, undefined, tuesday, cfg), 'EOD');
+  assert.equal(classify(friday, undefined, Date.parse('2026-05-27T00:00:00Z'), cfg), 'STALE');
+  assert.equal(classify({ ...friday, cad: 'rt' }, undefined, tuesday, cfg), 'STALE');
+});
+
 test('quality gate: SIM never selected, SNAP down-weighted, DIV flagged', () => {
   const cfg = testCfg();
   const meta = { id: 'LME_3M', unit: 'USD/t', freq: 'rt' };
