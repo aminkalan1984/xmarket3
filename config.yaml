@@ -110,6 +110,9 @@ adapters:
       - {name: "Google News · bauxite & freight", url: "https://news.google.com/rss/search?q=bauxite+OR+alumina+OR+%22Baltic+Dry%22&hl=en-US&gl=US&ceid=US:en"}
       - {name: "Google News · آلومینیوم", url: "https://news.google.com/rss/search?q=%D8%A2%D9%84%D9%88%D9%85%DB%8C%D9%86%DB%8C%D9%88%D9%85&hl=fa&gl=IR&ceid=IR:fa"}
       - {name: "Mining.com", url: "https://www.mining.com/feed/"}
+  webintel:
+    enabled: true          # خبریابی وب با Tavily + Firecrawl؛ کلیدها از TAVILY_API_KEY و FIRECRAWL_API_KEY
+    interval_seconds: 900
   simulator:
     enabled: false         # random walk for testing the pipeline — never enable in production
 

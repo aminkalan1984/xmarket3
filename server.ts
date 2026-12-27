@@ -41,6 +41,13 @@ import { attachSqlite, type Persistence } from './src/storage/sqlite.ts';
 import { focusPayload } from './src/focus.ts';
 import { chinaPricesPayload } from './src/china-prices.ts';
 import { formatAnalysisContext, formatChinaPricesContext } from './src/ai-context.ts';
+import {
+  researchExtract,
+  researchInstrument,
+  researchSearch,
+  webIntelStatus,
+} from './src/web-intel.ts';
+import { RESEARCH_CATALOG, WEB_NEWS_TOPICS, findResearchCatalog } from './src/research-catalog.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -726,6 +733,129 @@ export function createGatewayServer(cfg: GatewayConfig) {
 
   app.get('/api/china-prices', (_req, res) => {
     res.json(chinaPricesPayload());
+  });
+
+  // ---- web research (Tavily + Firecrawl) ----
+  const webIntelEnv = () => ({
+    TAVILY_API_KEY: process.env.TAVILY_API_KEY,
+    FIRECRAWL_API_KEY: process.env.FIRECRAWL_API_KEY,
+  });
+  const researchUnavailable = (res: import('express').Response): boolean => {
+    const providers = webIntelStatus(webIntelEnv());
+    if (providers.ready) return false;
+    res.status(503).json({
+      ok: false,
+      detail: 'TAVILY_API_KEY / FIRECRAWL_API_KEY are not set. Save them in Settings → Project settings → Secrets.',
+      providers,
+    });
+    return true;
+  };
+
+  app.get('/api/research/status', (_req, res) => {
+    const providers = webIntelStatus(webIntelEnv());
+    res.json({
+      ok: true,
+      generatedAt: new Date().toISOString(),
+      ...providers,
+      catalog: RESEARCH_CATALOG.map(({ id, label, unit, category, note }) => ({ id, label, unit, category, note })),
+      newsTopics: WEB_NEWS_TOPICS,
+    });
+  });
+
+  app.get('/api/research/catalog', (_req, res) => {
+    res.json({ ok: true, catalog: RESEARCH_CATALOG, newsTopics: WEB_NEWS_TOPICS });
+  });
+
+  app.get('/api/research/missing', (_req, res) => {
+    const f = focusPayload(hub, hub.status());
+    const off = (f.rows as Array<Record<string, unknown>>)
+      .filter((r) => r.status !== 'ok')
+      .map((r) => ({ key: r.key, label: r.label, unit: r.unit, note: r.note }));
+    res.json({
+      ok: true,
+      generatedAt: f.generatedAt,
+      providers: webIntelStatus(webIntelEnv()),
+      focusOff: off,
+      catalog: RESEARCH_CATALOG,
+      sources: hub.status(),
+    });
+  });
+
+  app.get('/api/research/search', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    if (!q) {
+      res.status(400).json({ ok: false, detail: 'q is required' });
+      return;
+    }
+    if (researchUnavailable(res)) return;
+    const rawLimit = Number(req.query.limit ?? 8);
+    const limit = Number.isFinite(rawLimit) ? Math.min(20, Math.max(1, Math.round(rawLimit))) : 8;
+    const topic = req.query.topic === 'news' ? 'news' : 'general';
+    try {
+      res.json({ ok: true, ...(await researchSearch(webIntelEnv(), q, { limit, topic })) });
+    } catch (e) {
+      res.status(502).json({ ok: false, detail: e instanceof Error ? e.message : String(e) });
+    }
+  });
+
+  app.post('/api/research/extract', async (req, res) => {
+    if (researchUnavailable(res)) return;
+    const body = (req.body || {}) as {
+      url?: string;
+      urls?: string[];
+      query?: string;
+      limit?: number;
+      maxChars?: number;
+      topic?: 'general' | 'news';
+    };
+    const urls = Array.isArray(body.urls) ? body.urls : body.url ? [body.url] : [];
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    if (urls.length === 0 && !query) {
+      res.status(400).json({ ok: false, detail: 'url, urls or query is required' });
+      return;
+    }
+    try {
+      res.json({
+        ok: true,
+        ...(await researchExtract(webIntelEnv(), {
+          urls,
+          query: query || undefined,
+          limit: body.limit,
+          maxChars: body.maxChars,
+          topic: body.topic,
+        })),
+      });
+    } catch (e) {
+      res.status(502).json({ ok: false, detail: e instanceof Error ? e.message : String(e) });
+    }
+  });
+
+  app.get('/api/research/instrument', async (req, res) => {
+    const id = String(req.query.id || '').trim();
+    const def = findResearchCatalog(id);
+    if (!def) {
+      res.status(404).json({ ok: false, detail: 'unknown instrument id' });
+      return;
+    }
+    if (researchUnavailable(res)) return;
+    const q = String(req.query.q || '').trim();
+    const extract = req.query.extract !== '0';
+    const rawLimit = Number(req.query.limit ?? 6);
+    const limit = Number.isFinite(rawLimit) ? Math.min(15, Math.max(1, Math.round(rawLimit))) : 6;
+    const rawScrape = Number(req.query.scrape ?? 2);
+    const scrapeLimit = Number.isFinite(rawScrape) ? Math.min(5, Math.max(0, Math.round(rawScrape))) : 2;
+    try {
+      res.json({
+        ok: true,
+        ...(await researchInstrument(webIntelEnv(), q ? { ...def, queries: [q] } : def, {
+          extract,
+          limit,
+          scrapeLimit,
+        })),
+      });
+    } catch (e) {
+      res.status(502).json({ ok: false, detail: e instanceof Error ? e.message : String(e) });
+    }
   });
 
   app.get('/api/ai/status', (_req, res) => {

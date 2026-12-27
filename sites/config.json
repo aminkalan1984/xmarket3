@@ -149,6 +149,10 @@
         }
       ]
     },
+    "webintel": {
+      "enabled": true,
+      "interval_seconds": 900
+    },
     "simulator": {
       "enabled": false
     }

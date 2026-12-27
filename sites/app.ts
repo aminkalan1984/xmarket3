@@ -8,6 +8,7 @@ import {
   getHub,
   getMetalCharts,
   refresh,
+  grantFetchBudget,
   snapshotQuotes,
   statusMap,
   cacheDiag,
@@ -41,9 +42,15 @@ import { cfg as gatewayCfg } from './gateway.ts';
 import { requireAnalysisConfig, type AnalysisConfig } from '../src/analysis/config.ts';
 import { InsightEngine, MemoryForecastStore } from '../src/analysis/engine.ts';
 import { handleAnalysis, hubDataSource } from '../src/analysis/http.ts';
-import { focusPayload } from '../src/focus.ts';
-import { chinaPricesPayload } from '../src/china-prices.ts';
+import { chinaPricesPayload, verifiedChinaRow } from '../src/china-prices.ts';
 import { formatAnalysisContext, formatChinaPricesContext } from '../src/ai-context.ts';
+import {
+  researchExtract,
+  researchInstrument,
+  researchSearch,
+  webIntelStatus,
+} from '../src/web-intel.ts';
+import { RESEARCH_CATALOG, WEB_NEWS_TOPICS, findResearchCatalog } from '../src/research-catalog.ts';
 
 // ---------------------------------------------------------------------------- ALX Insight Engine (stateless Worker variant)
 // Same engine/handler as the Node gateway; forecasts are kept in memory only (no SQLite in the Worker) and the
@@ -85,6 +92,26 @@ interface Env {
   ALX_NAVASAN_KEY?: string;
   ALX_JARVIS_KEY?: string;
   ALX_JARVIS_BASE_URL?: string;
+  TAVILY_API_KEY?: string;
+  FIRECRAWL_API_KEY?: string;
+}
+
+function researchEnv(env: Env) {
+  return { TAVILY_API_KEY: env.TAVILY_API_KEY, FIRECRAWL_API_KEY: env.FIRECRAWL_API_KEY };
+}
+
+function researchUnavailable(env: Env): Response | null {
+  const providers = webIntelStatus(researchEnv(env));
+  if (providers.ready) return null;
+  return json(
+    {
+      ok: false,
+      detail:
+        'TAVILY_API_KEY / FIRECRAWL_API_KEY are not set. Save them in Settings → Project settings → Secrets.',
+      providers,
+    },
+    503,
+  );
 }
 
 // --------------------------------------------------------------------------- AI provider (Jarvis, Responses API, gpt-6-astra)
@@ -824,6 +851,32 @@ function focusPayload() {
 
   const rows = FOCUS_DEFS.map((def) => {
     if (def.ids.length === 0) {
+      const verified = verifiedChinaRow(def.key);
+      if (verified && verified.value !== null) {
+        return {
+          key: def.key,
+          label: def.label,
+          sub: def.sub,
+          unit: def.unit,
+          id: def.key,
+          status: 'ok',
+          note: verified.note || 'با حداقل دو منبع معتبر تأیید شده است',
+          latest: verified.value,
+          src: verified.sources.filter((s) => s.agrees).map((s) => s.domain).join(' + '),
+          asOf: verified.date,
+          delayed: false,
+          bid: null,
+          ask: null,
+          series7: [],
+          series30: [],
+          change7: null,
+          change30: null,
+          delta7: null,
+          delta30: null,
+          points: 0,
+          verifiedBy: verified.verifiedBy,
+        };
+      }
       return {
         key: def.key,
         label: def.label,
@@ -1039,13 +1092,99 @@ export default {
           return json(anomaliesPayload());
         }
 
-        if (route === 'focus') {
-          await refresh(env);
-          return json(focusPayload(getHub(), statusMap()));
-        }
-
         if (route === 'china-prices') {
           return json(chinaPricesPayload());
+        }
+
+        // ---- web research (Tavily + Firecrawl) ----
+        if (route === 'research/status') {
+          const providers = webIntelStatus(researchEnv(env));
+          return json({
+            ok: true,
+            generatedAt: new Date().toISOString(),
+            ...providers,
+            catalog: RESEARCH_CATALOG.map(({ id, label, unit, category, note }) => ({ id, label, unit, category, note })),
+            newsTopics: WEB_NEWS_TOPICS,
+          });
+        }
+
+        if (route === 'research/catalog') {
+          return json({ ok: true, catalog: RESEARCH_CATALOG, newsTopics: WEB_NEWS_TOPICS });
+        }
+
+        if (route === 'research/missing') {
+          await refresh(env);
+          const f = focusPayload();
+          const off = f.rows
+            .filter((r) => r.status !== 'ok')
+            .map((r) => ({ key: r.key, label: r.label, unit: r.unit, note: r.note }));
+          return json({
+            ok: true,
+            generatedAt: f.generatedAt,
+            providers: webIntelStatus(researchEnv(env)),
+            focusOff: off,
+            catalog: RESEARCH_CATALOG,
+            sources: statusMap(),
+          });
+        }
+
+        if (route === 'research/search') {
+          const q = String(url.searchParams.get('q') || '').trim();
+          if (!q) return json({ ok: false, detail: 'q is required' }, 400);
+          const unavailable = researchUnavailable(env);
+          if (unavailable) return unavailable;
+          grantFetchBudget(14);
+          const limit = Math.min(20, Math.max(1, Math.round(num(url.searchParams.get('limit') ?? 8, 8))));
+          const topic = url.searchParams.get('topic') === 'news' ? 'news' : 'general';
+          return json({ ok: true, ...(await researchSearch(researchEnv(env), q, { limit, topic })) });
+        }
+
+        if (route === 'research/extract' && request.method === 'POST') {
+          const unavailable = researchUnavailable(env);
+          if (unavailable) return unavailable;
+          const body = (await request.json().catch(() => ({}))) as {
+            url?: string;
+            urls?: string[];
+            query?: string;
+            limit?: number;
+            maxChars?: number;
+            topic?: 'general' | 'news';
+          };
+          const urls = Array.isArray(body.urls) ? body.urls : body.url ? [body.url] : [];
+          const query = typeof body.query === 'string' ? body.query.trim() : '';
+          if (urls.length === 0 && !query) return json({ ok: false, detail: 'url, urls or query is required' }, 400);
+          grantFetchBudget(16);
+          return json({
+            ok: true,
+            ...(await researchExtract(researchEnv(env), {
+              urls,
+              query: query || undefined,
+              limit: body.limit,
+              maxChars: body.maxChars,
+              topic: body.topic,
+            })),
+          });
+        }
+
+        if (route === 'research/instrument') {
+          const id = String(url.searchParams.get('id') || '').trim();
+          const def = findResearchCatalog(id);
+          if (!def) return json({ ok: false, detail: 'unknown instrument id' }, 404);
+          const unavailable = researchUnavailable(env);
+          if (unavailable) return unavailable;
+          grantFetchBudget(18);
+          const q = String(url.searchParams.get('q') || '').trim();
+          const extract = url.searchParams.get('extract') !== '0';
+          const limit = Math.min(15, Math.max(1, Math.round(num(url.searchParams.get('limit') ?? 6, 6))));
+          const scrapeLimit = Math.min(5, Math.max(0, Math.round(num(url.searchParams.get('scrape') ?? 2, 2))));
+          return json({
+            ok: true,
+            ...(await researchInstrument(
+              researchEnv(env),
+              q ? { ...def, queries: [q] } : def,
+              { extract, limit, scrapeLimit },
+            )),
+          });
         }
 
         if (route.startsWith('analysis/')) {

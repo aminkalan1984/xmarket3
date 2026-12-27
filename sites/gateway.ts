@@ -16,6 +16,8 @@ import {
   WestmetallAdapter,
 } from '../src/adapters.ts';
 import { applyEnv } from './shims.ts';
+import { researchSearch, webIntelStatus } from '../src/web-intel.ts';
+import { WEB_NEWS_TOPICS } from '../src/research-catalog.ts';
 
 const UA = {
   'User-Agent':
@@ -689,6 +691,48 @@ async function pullNews(): Promise<void> {
   mark('financialnews', meta.fetchedCount > 0 ? 'ok' : 'err', `${meta.fetchedCount} items · ${meta.providers.join(' + ')}`, meta.fetchedCount);
 }
 
+// --------------------------------------------------------------------------- Tavily + Firecrawl web news discovery
+async function pullWebIntel(): Promise<void> {
+  const env = {
+    TAVILY_API_KEY: process.env.TAVILY_API_KEY,
+    FIRECRAWL_API_KEY: process.env.FIRECRAWL_API_KEY,
+  };
+  const status = webIntelStatus(env);
+  if (!status.ready) {
+    mark('webintel', 'off', 'TAVILY_API_KEY / FIRECRAWL_API_KEY missing');
+    return;
+  }
+  const s = sourceState('webintel');
+  const idx = (s.cursor ?? 0) % WEB_NEWS_TOPICS.length;
+  const query = WEB_NEWS_TOPICS[idx];
+  s.cursor = (idx + 1) % WEB_NEWS_TOPICS.length;
+  const out = await researchSearch(env, query, { limit: 6, topic: 'news' });
+  const items = out.results
+    .filter((r) => r.title && r.url)
+    .map((r) => ({
+      title: r.title,
+      url: r.url,
+      src: `${r.provider === 'tavily' ? 'Tavily' : 'Firecrawl'} · ${r.domain}`.slice(0, 60),
+      ts: r.publishedAt || new Date().toISOString(),
+      summary: (r.snippet || r.title).slice(0, 400),
+    }));
+  if (items.length > 0) await hubRefNews().publishNews(items);
+  const okProviders = [
+    out.providers.tavily.ok ? 'Tavily' : '',
+    out.providers.firecrawl.ok ? 'Firecrawl' : '',
+  ].filter(Boolean);
+  mark(
+    'webintel',
+    okProviders.length > 0 ? 'ok' : 'err',
+    `${items.length} items · ${okProviders.join(' + ') || 'providers failed'} · ${query}`,
+    items.length,
+  );
+}
+
+function hubRefNews() {
+  return getHub();
+}
+
 // --------------------------------------------------------------------------- ExchangeRate-API (global secondary FX)
 async function pullExchangeRate(): Promise<void> {
   const er = getExchangeRate();
@@ -723,6 +767,7 @@ const SOURCES: SourceDef[] = [
   { name: 'yahoo', ttl: 3 * 60_000, pull: pullYahoo },
   { name: 'rss', ttl: 10 * 60_000, pull: pullRss },
   { name: 'financialnews', ttl: 10 * 60_000, pull: pullNews },
+  { name: 'webintel', ttl: 15 * 60_000, pull: pullWebIntel },
   { name: 'exchangerate', ttl: 10 * 60_000, pull: pullExchangeRate },
   { name: 'metalcharts', ttl: 6 * 60_000, pull: pullMetalCharts },
 ];
@@ -778,6 +823,7 @@ const COST: Record<string, number> = {
   tgju: 4,
   rss: RSS_BATCH + 3,
   financialnews: 4,
+  webintel: 2,
   exchangerate: 1,
   metalcharts: 1,
 };
@@ -979,6 +1025,11 @@ export async function refresh(env: unknown, opts: { force?: boolean } = {}): Pro
 
 export function refreshInBackground(env: unknown): void {
   void refresh(env).catch(() => undefined);
+}
+
+// Research routes make outbound calls after refresh(); top up the per-invocation subrequest budget.
+export function grantFetchBudget(n = 12): void {
+  fetchBudget = Math.max(fetchBudget, Math.max(1, Math.round(n)));
 }
 
 export function statusMap(): Record<string, SourceStatus> {

@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AdapterLike, AdapterStatus, GatewayConfig, Hub, NewsInput, QuoteInput } from './hub.ts';
 import { utcnow } from './hub.ts';
+import { researchSearch } from './web-intel.ts';
+import { WEB_NEWS_TOPICS } from './research-catalog.ts';
 
 const UA = {
   'User-Agent':
@@ -934,6 +936,54 @@ export class CsvDropAdapter extends Adapter {
   }
 }
 
+// ============================================================================ Tavily + Firecrawl web news discovery
+// Searches the open web with both providers on a rotating topic list and publishes
+// the hits into the shared news store (used by the news/events tab and AI context).
+export class WebIntelAdapter extends Adapter {
+  name = 'webintel';
+  src = 'WEB_INTEL';
+  private cursor = 0;
+
+  async run(): Promise<void> {
+    const tavilyKey = String(this.cfg.tavily_key || process.env.TAVILY_API_KEY || '').trim();
+    const firecrawlKey = String(this.cfg.firecrawl_key || process.env.FIRECRAWL_API_KEY || '').trim();
+    if (!tavilyKey && !firecrawlKey) {
+      this.state = 'off';
+      this.msg = 'TAVILY_API_KEY / FIRECRAWL_API_KEY missing';
+      return;
+    }
+    const env = { TAVILY_API_KEY: tavilyKey, FIRECRAWL_API_KEY: firecrawlKey };
+    const every = Math.max(180, Number(this.cfg.interval_seconds ?? 900));
+    while (!this.stopFlag) {
+      const query = WEB_NEWS_TOPICS[this.cursor % WEB_NEWS_TOPICS.length];
+      this.cursor += 1;
+      try {
+        const out = await researchSearch(env, query, { limit: 6, topic: 'news' });
+        const items = out.results
+          .filter((r) => r.title && r.url)
+          .map((r) => ({
+            title: r.title,
+            url: r.url,
+            src: `${r.provider === 'tavily' ? 'Tavily' : 'Firecrawl'} · ${r.domain}`.slice(0, 60),
+            ts: r.publishedAt || new Date().toISOString(),
+            summary: (r.snippet || r.title).slice(0, 400),
+          }));
+        if (items.length > 0) await this.hub.publishNews(items);
+        this.count += items.length;
+        const okProviders = [
+          out.providers.tavily.ok ? 'Tavily' : '',
+          out.providers.firecrawl.ok ? 'Firecrawl' : '',
+        ].filter(Boolean);
+        if (okProviders.length > 0) this.ok(`${items.length} items · ${okProviders.join(' + ')} · ${query}`);
+        else this.err(`providers failed · ${query}`);
+      } catch (e) {
+        this.err(e instanceof Error ? e.message : String(e));
+      }
+      await sleep(every * 1000);
+    }
+  }
+}
+
 // ============================================================================ RSS / Atom news
 interface RssFeedConfig {
   name?: string;
@@ -1634,6 +1684,7 @@ export function buildAdapters(hub: Hub, cfg: GatewayConfig): Record<string, Adap
     tgju: new TgjuAdapter(hub, acfg.tgju),
     exchangerate: new ExchangeRateApiAdapter(hub, acfg.exchangerate || { enabled: true }),
     financialnews: new FinancialNewsAdapter(hub, acfg.financialnews || { enabled: true }),
+    webintel: new WebIntelAdapter(hub, acfg.webintel || { enabled: true }),
     navasan: new NavasanAdapter(hub, acfg.navasan),
     yahoo: new YahooAdapter(hub, acfg.yahoo),
     http: new HttpJsonAdapter(hub, acfg.http),

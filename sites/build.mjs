@@ -129,7 +129,7 @@ const FOCUS_CSS = `<style id="alx-focus-css">
 const FOCUS_HTML = `${FOCUS_CSS}
 <div id="alxF">
   <div class="fh">
-    <div><b>TERMINAL ⟩ مانیتور درخواستی بازار</b><small id="alxFs">نرخ بهره و بازده آمریکا · آلومینا و آلومینیوم شانگهای · آلومینیوم لندن · SMM / Mysteel / Alibaba</small></div>
+    <div><b>TERMINAL ⟩ مانیتور درخواستی بازار</b><small id="alxFs">نرخ بهره و بازده آمریکا · آلومینا و آلومینیوم شانگهای · آلومینیوم لندن · SMM</small></div>
     <div class="fa"><label><input type="checkbox" id="alxAll"> نمایش همهٔ پنل‌ها</label><span id="alxUpd">—</span><button id="alxR" type="button">به‌روزرسانی</button></div>
   </div>
   <div class="rank" id="alxRank"></div>

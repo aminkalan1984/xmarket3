@@ -160,6 +160,10 @@ var config_default = {
         }
       ]
     },
+    webintel: {
+      enabled: true,
+      interval_seconds: 900
+    },
     simulator: {
       enabled: false
     }
@@ -1529,12 +1533,635 @@ var Hub = class {
   }
 };
 
+// src/web-intel.ts
+var TAVILY_BASE = "https://api.tavily.com";
+var FIRECRAWL_BASE = "https://api.firecrawl.dev/v2";
+var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function clamp(n2, min, max) {
+  if (!Number.isFinite(n2)) return min;
+  return Math.min(max, Math.max(min, Math.round(n2)));
+}
+function trimKey(value) {
+  return String(value || "").trim();
+}
+function webIntelStatus(env) {
+  const tavily = Boolean(trimKey(env?.TAVILY_API_KEY));
+  const firecrawl = Boolean(trimKey(env?.FIRECRAWL_API_KEY));
+  const missing = [];
+  if (!tavily) missing.push("TAVILY_API_KEY");
+  if (!firecrawl) missing.push("FIRECRAWL_API_KEY");
+  return {
+    ready: tavily || firecrawl,
+    providers: { tavily, firecrawl },
+    missing,
+    endpoints: { tavily: TAVILY_BASE, firecrawl: FIRECRAWL_BASE }
+  };
+}
+function errorMessage(e) {
+  return e instanceof Error ? e.message : String(e);
+}
+var cache = /* @__PURE__ */ new Map();
+var CACHE_LIMIT = 180;
+function cacheGet(key) {
+  const row = cache.get(key);
+  if (!row) return null;
+  if (row.exp <= Date.now()) {
+    cache.delete(key);
+    return null;
+  }
+  return row.value;
+}
+function cacheSet(key, value, ttlMs) {
+  if (cache.size >= CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== void 0) cache.delete(oldest);
+  }
+  cache.set(key, { exp: Date.now() + ttlMs, value });
+}
+function cleanText(value, max = 500) {
+  return String(value ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+function safeHttpUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : "";
+  } catch {
+    return "";
+  }
+}
+function normalizeUrl(raw) {
+  try {
+    const u = new URL(raw.trim());
+    u.hash = "";
+    for (const key of Array.from(u.searchParams.keys())) {
+      if (/^utm_/i.test(key) || key === "gclid" || key === "fbclid") u.searchParams.delete(key);
+    }
+    return u.toString().replace(/\/+$/, "");
+  } catch {
+    return raw.trim().replace(/\/+$/, "");
+  }
+}
+function domainOf(raw) {
+  try {
+    return new URL(raw).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+function normalizeDate(raw) {
+  if (raw === void 0 || raw === null || raw === "") return void 0;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const ms2 = raw > 1e12 ? raw : raw * 1e3;
+    return new Date(ms2).toISOString();
+  }
+  const s = String(raw).trim();
+  if (!s) return void 0;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : void 0;
+}
+var NonRetryableError = class extends Error {
+};
+async function postJson(url, key, body, opts) {
+  const attempts = Math.max(1, opts.attempts ?? 2);
+  let lastErr = null;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) await sleep(700 * attempt);
+    try {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${key}` },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 3e4)
+      });
+      if (r.status === 429 || r.status >= 500) {
+        const retryAfter = Number(r.headers.get("retry-after"));
+        lastErr = new Error(`${opts.label} HTTP ${r.status}`);
+        if (attempt < attempts - 1) {
+          if (Number.isFinite(retryAfter) && retryAfter > 0) await sleep(Math.min(2500, retryAfter * 1e3));
+          continue;
+        }
+        throw lastErr;
+      }
+      if (!r.ok) {
+        const detail = await r.text().catch(() => "");
+        throw new NonRetryableError(
+          `${opts.label} HTTP ${r.status}${detail ? `: ${detail.replace(/\s+/g, " ").slice(0, 160)}` : ""}`
+        );
+      }
+      return await r.json();
+    } catch (e) {
+      if (e instanceof NonRetryableError) throw e;
+      lastErr = e instanceof Error ? e : new Error(String(e));
+    }
+  }
+  throw lastErr || new Error(`${opts.label} failed`);
+}
+async function tavilySearch(env, query, opts = {}) {
+  const key = trimKey(env?.TAVILY_API_KEY);
+  if (!key) throw new Error("TAVILY_API_KEY is not set");
+  const q2 = query.trim();
+  if (!q2) throw new Error("query is required");
+  const limit = clamp(opts.limit ?? 8, 1, 20);
+  const topic = opts.topic === "news" ? "news" : "general";
+  const cacheKey = `tavily:search:${topic}:${limit}:${q2}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+  const body = {
+    query: q2,
+    max_results: limit,
+    search_depth: opts.searchDepth === "advanced" ? "advanced" : "basic",
+    topic,
+    include_answer: false
+  };
+  if (topic === "news" && opts.days) body.days = clamp(opts.days, 1, 30);
+  const j = await postJson(`${TAVILY_BASE}/search`, key, body, {
+    label: "Tavily search",
+    timeoutMs: opts.timeoutMs ?? 25e3
+  });
+  const hits = [];
+  for (const item of j.results || []) {
+    const url = safeHttpUrl(item.url);
+    if (!url) continue;
+    hits.push({
+      title: cleanText(item.title, 240) || domainOf(url),
+      url,
+      domain: domainOf(url),
+      snippet: cleanText(item.content, 600),
+      provider: "tavily",
+      publishedAt: normalizeDate(item.published_date),
+      score: typeof item.score === "number" && Number.isFinite(item.score) ? item.score : void 0
+    });
+  }
+  cacheSet(cacheKey, hits, 10 * 6e4);
+  return hits;
+}
+async function tavilyExtract(env, urls, opts = {}) {
+  const key = trimKey(env?.TAVILY_API_KEY);
+  if (!key) throw new Error("TAVILY_API_KEY is not set");
+  const clean = Array.from(new Set(urls.map(safeHttpUrl).filter(Boolean))).slice(0, 10);
+  if (clean.length === 0) return [];
+  const cacheKey = `tavily:extract:${clean.join("|")}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+  const j = await postJson(`${TAVILY_BASE}/extract`, key, { urls: clean, format: "markdown" }, {
+    label: "Tavily extract",
+    timeoutMs: opts.timeoutMs ?? 45e3
+  });
+  const docs = [];
+  for (const item of j.results || []) {
+    const url = safeHttpUrl(item.url);
+    const markdown = String(item.raw_content || "").trim();
+    if (!url || !markdown) continue;
+    docs.push({ url, title: cleanText(item.title, 240) || domainOf(url), markdown, via: "tavily" });
+  }
+  cacheSet(cacheKey, docs, 30 * 6e4);
+  return docs;
+}
+async function firecrawlSearch(env, query, opts = {}) {
+  const key = trimKey(env?.FIRECRAWL_API_KEY);
+  if (!key) throw new Error("FIRECRAWL_API_KEY is not set");
+  const q2 = query.trim();
+  if (!q2) throw new Error("query is required");
+  const limit = clamp(opts.limit ?? 8, 1, 20);
+  const topic = opts.topic === "news" ? "news" : "general";
+  const cacheKey = `firecrawl:search:${topic}:${limit}:${q2}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+  const j = await postJson(`${FIRECRAWL_BASE}/search`, key, {
+    query: q2,
+    limit,
+    sources: topic === "news" ? ["web", "news"] : ["web"]
+  }, {
+    label: "Firecrawl search",
+    timeoutMs: opts.timeoutMs ?? 35e3
+  });
+  if (j.success === false) throw new Error(j.error || "Firecrawl search failed");
+  const data = j.data;
+  const items = Array.isArray(data) ? data : [...data?.web || [], ...topic === "news" ? data?.news || [] : []];
+  const hits = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of items) {
+    const url = safeHttpUrl(item.url);
+    if (!url) continue;
+    const k = normalizeUrl(url);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    hits.push({
+      title: cleanText(item.title, 240) || domainOf(url),
+      url,
+      domain: domainOf(url),
+      snippet: cleanText(item.description || item.snippet, 600),
+      provider: "firecrawl",
+      publishedAt: normalizeDate(item.date || item.publishedDate)
+    });
+  }
+  cacheSet(cacheKey, hits, 10 * 6e4);
+  return hits;
+}
+var lastFirecrawlAt = 0;
+async function firecrawlThrottle() {
+  if (lastFirecrawlAt === 0) {
+    lastFirecrawlAt = Date.now();
+    return;
+  }
+  const wait = 1100 - (Date.now() - lastFirecrawlAt);
+  if (wait > 0) await sleep(wait);
+  lastFirecrawlAt = Date.now();
+}
+async function firecrawlScrape(env, url, opts = {}) {
+  const key = trimKey(env?.FIRECRAWL_API_KEY);
+  if (!key) throw new Error("FIRECRAWL_API_KEY is not set");
+  const target = safeHttpUrl(url);
+  if (!target) throw new Error("valid http(s) url is required");
+  const cacheKey = `firecrawl:scrape:${target}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+  await firecrawlThrottle();
+  const j = await postJson(`${FIRECRAWL_BASE}/scrape`, key, {
+    url: target,
+    formats: opts.links === false ? ["markdown"] : ["markdown", "links"],
+    onlyMainContent: true,
+    waitFor: 2500,
+    timeout: 3e4
+  }, {
+    label: "Firecrawl scrape",
+    timeoutMs: opts.timeoutMs ?? 5e4
+  });
+  const markdown = String(j.data?.markdown || "").trim();
+  if (j.success === false || !markdown) throw new Error(j.error || "Firecrawl scrape returned no markdown");
+  const doc = {
+    url: target,
+    title: cleanText(j.data?.metadata?.title, 240) || domainOf(target),
+    markdown,
+    via: "firecrawl",
+    links: Array.isArray(j.data?.links) ? j.data?.links.slice(0, 100) : []
+  };
+  cacheSet(cacheKey, doc, 30 * 6e4);
+  return doc;
+}
+async function researchSearch(env, query, opts = {}) {
+  const q2 = query.trim();
+  if (!q2) throw new Error("query is required");
+  const limit = clamp(opts.limit ?? 8, 1, 20);
+  const tavilyKey = trimKey(env?.TAVILY_API_KEY);
+  const firecrawlKey = trimKey(env?.FIRECRAWL_API_KEY);
+  const [tavily, firecrawl] = await Promise.allSettled([
+    tavilyKey ? tavilySearch(env, q2, { ...opts, limit }) : Promise.reject(new Error("TAVILY_API_KEY is not set")),
+    firecrawlKey ? firecrawlSearch(env, q2, { ...opts, limit }) : Promise.reject(new Error("FIRECRAWL_API_KEY is not set"))
+  ]);
+  const providers = {
+    tavily: { configured: Boolean(tavilyKey), ok: false, count: 0 },
+    firecrawl: { configured: Boolean(firecrawlKey), ok: false, count: 0 }
+  };
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  const add = (hits) => {
+    for (const hit of hits) {
+      const k = normalizeUrl(hit.url);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      results.push(hit);
+    }
+  };
+  if (tavily.status === "fulfilled") {
+    providers.tavily.ok = true;
+    providers.tavily.count = tavily.value.length;
+    add(tavily.value);
+  } else {
+    providers.tavily.error = errorMessage(tavily.reason);
+  }
+  if (firecrawl.status === "fulfilled") {
+    providers.firecrawl.ok = true;
+    providers.firecrawl.count = firecrawl.value.length;
+    add(firecrawl.value);
+  } else {
+    providers.firecrawl.error = errorMessage(firecrawl.reason);
+  }
+  const max = Math.min(40, limit * 2);
+  return {
+    query: q2,
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    results: results.slice(0, max),
+    providers
+  };
+}
+function trimDocument(doc, maxChars) {
+  return {
+    ...doc,
+    markdown: doc.markdown.length > maxChars ? doc.markdown.slice(0, maxChars) : doc.markdown
+  };
+}
+async function researchExtract(env, opts) {
+  const limit = clamp(opts.limit ?? 4, 1, 8);
+  const maxChars = clamp(opts.maxChars ?? 12e3, 500, 6e4);
+  const errors = [];
+  let searched;
+  let urls = Array.from(new Set((opts.urls || []).map(safeHttpUrl).filter(Boolean)));
+  if (urls.length === 0) {
+    const query = String(opts.query || "").trim();
+    if (!query) throw new Error("urls or query is required");
+    searched = await researchSearch(env, query, { limit: Math.max(limit, 4), topic: opts.topic });
+    urls = searched.results.map((r) => r.url);
+  }
+  urls = Array.from(new Set(urls.map(normalizeUrl))).slice(0, limit);
+  if (urls.length === 0) {
+    errors.push("no URLs found to extract");
+    return { query: opts.query?.trim() || void 0, generatedAt: (/* @__PURE__ */ new Date()).toISOString(), documents: [], errors, searched };
+  }
+  const documents = [];
+  const fetched = /* @__PURE__ */ new Set();
+  const firecrawlKey = trimKey(env?.FIRECRAWL_API_KEY);
+  const tavilyKey = trimKey(env?.TAVILY_API_KEY);
+  if (firecrawlKey) {
+    for (const url of urls) {
+      try {
+        const doc = await firecrawlScrape(env, url);
+        documents.push(trimDocument(doc, maxChars));
+        fetched.add(url);
+      } catch (e) {
+        errors.push(`firecrawl ${url}: ${errorMessage(e)}`);
+      }
+    }
+  }
+  const pending = urls.filter((u) => !fetched.has(u));
+  if (pending.length > 0) {
+    if (tavilyKey) {
+      try {
+        const docs = await tavilyExtract(env, pending);
+        for (const doc of docs) documents.push(trimDocument(doc, maxChars));
+        if (docs.length === 0) errors.push("Tavily extract returned no documents");
+      } catch (e) {
+        errors.push(`tavily extract: ${errorMessage(e)}`);
+      }
+    } else {
+      errors.push("TAVILY_API_KEY is not set (no fallback extract)");
+    }
+  }
+  return {
+    query: opts.query?.trim() || void 0,
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    documents,
+    errors,
+    searched
+  };
+}
+function extractFigureCandidates(markdown, max = 25) {
+  const text = String(markdown || "").replace(/\r/g, "").replace(/[ \t]+/g, " ");
+  if (!text) return [];
+  const patterns = [
+    { re: /([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:CNY|RMB|yuan|Yuan)\s*(?:\/|per)\s*(?:t|tonne|ton|mt)\b/gi, unit: "CNY/t" },
+    { re: /([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:USD|US\$|\$)\s*(?:\/|per)\s*(?:t|tonne|ton|mt|dmt)\b/gi, unit: "USD/t" },
+    { re: /([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:CNY|RMB|yuan|Yuan)\s*(?:\/|per)\s*kWh\b/gi, unit: "CNY/kWh" },
+    { re: /([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:kt|thousand tonnes|thousand tons|thousand metric tons)\b/gi, unit: "kt" },
+    { re: /([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:Mt|million tonnes|million tons|million metric tons)\b/gi, unit: "Mt" },
+    { re: /([0-9][0-9,]*(?:\.[0-9]+)?)\s*lots\b/gi, unit: "lots" }
+  ];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const { re, unit } of patterns) {
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const value = Number(m[1].replace(/,/g, ""));
+      if (!Number.isFinite(value) || value <= 0 || value > 1e12) continue;
+      const key = `${unit}:${value}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const start = Math.max(0, m.index - 70);
+      const end = Math.min(text.length, m.index + m[0].length + 70);
+      out.push({ value, unit, context: cleanText(text.slice(start, end), 220) });
+      if (out.length >= max) return out;
+    }
+  }
+  return out;
+}
+async function researchInstrument(env, def, opts = {}) {
+  const limit = clamp(opts.limit ?? 6, 1, 15);
+  const queries = def.queries.map((q2) => q2.trim()).filter(Boolean).slice(0, 3);
+  const errors = [];
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  const providers = {
+    tavily: { configured: Boolean(trimKey(env?.TAVILY_API_KEY)), ok: false, count: 0 },
+    firecrawl: { configured: Boolean(trimKey(env?.FIRECRAWL_API_KEY)), ok: false, count: 0 }
+  };
+  for (const query of queries) {
+    try {
+      const s = await researchSearch(env, query, { limit, topic: opts.topic });
+      providers.tavily.ok = providers.tavily.ok || s.providers.tavily.ok;
+      providers.firecrawl.ok = providers.firecrawl.ok || s.providers.firecrawl.ok;
+      providers.tavily.count += s.providers.tavily.count;
+      providers.firecrawl.count += s.providers.firecrawl.count;
+      if (s.providers.tavily.error) providers.tavily.error = s.providers.tavily.error;
+      if (s.providers.firecrawl.error) providers.firecrawl.error = s.providers.firecrawl.error;
+      for (const hit of s.results) {
+        const k = normalizeUrl(hit.url);
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        results.push(hit);
+      }
+    } catch (e) {
+      errors.push(`${query}: ${errorMessage(e)}`);
+    }
+  }
+  let documents = [];
+  if (opts.extract !== false && results.length > 0) {
+    const urls = results.slice(0, clamp(opts.scrapeLimit ?? 2, 0, 5)).map((r) => r.url);
+    if (urls.length > 0) {
+      try {
+        const ext = await researchExtract(env, { urls, limit: urls.length, maxChars: opts.maxChars ?? 9e3 });
+        documents = ext.documents;
+        errors.push(...ext.errors);
+      } catch (e) {
+        errors.push(`extract: ${errorMessage(e)}`);
+      }
+    }
+  }
+  const figures = [];
+  for (const doc of documents) {
+    for (const fig of extractFigureCandidates(doc.markdown)) {
+      figures.push({ ...fig, url: doc.url });
+    }
+  }
+  return {
+    id: def.id,
+    label: def.label,
+    unit: def.unit,
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    queries,
+    providers,
+    results,
+    documents,
+    figures,
+    errors
+  };
+}
+
+// src/research-catalog.ts
+var RESEARCH_CATALOG = [
+  {
+    id: "smm_ao",
+    label: "\u0634\u0627\u062E\u0635 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u06CC \u0686\u06CC\u0646 (SMM)",
+    unit: "CNY/t",
+    category: "focus",
+    note: "\u0628\u0631\u0627\u06CC \u0631\u062F\u06CC\u0641 smm_ao \u0635\u0641\u062D\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644\u061B \u0641\u0642\u0637 \u0639\u062F\u062F \u062A\u0623\u06CC\u06CC\u062F\u0634\u062F\u0647\u0654 \u062F\u0648 \u0645\u0646\u0628\u0639 \u0645\u0633\u062A\u0642\u0644 \u0646\u0645\u0627\u06CC\u0634 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F.",
+    queries: [
+      "SMM alumina index CNY per tonne China today",
+      "SMM \u6C27\u5316\u94DD\u6307\u6570 \u4ECA\u65E5 \u4EF7\u683C \u5143/\u5428"
+    ]
+  },
+  {
+    id: "smm_al",
+    label: "\u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 A00 \u0686\u06CC\u0646 (SMM)",
+    unit: "CNY/t",
+    category: "focus",
+    note: "\u0628\u0631\u0627\u06CC \u0631\u062F\u06CC\u0641 smm_al \u0635\u0641\u062D\u0647\u0654 \u062A\u0631\u0645\u06CC\u0646\u0627\u0644\u061B \u0641\u0642\u0637 \u0639\u062F\u062F \u062A\u0623\u06CC\u06CC\u062F\u0634\u062F\u0647\u0654 \u062F\u0648 \u0645\u0646\u0628\u0639 \u0645\u0633\u062A\u0642\u0644 \u0646\u0645\u0627\u06CC\u0634 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F.",
+    queries: [
+      "SMM A00 aluminium ingot price Shanghai CNY per tonne today",
+      "SMM A00 \u94DD\u952D \u4EF7\u683C \u4ECA\u65E5 \u4E0A\u6D77"
+    ]
+  },
+  {
+    id: "YANGSHAN_PREM",
+    label: "\u067E\u0631\u06CC\u0645\u06CC\u0648\u0645 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627 \u06CC\u0627\u0646\u06AF\u0634\u0627\u0646 (CIF \u0686\u06CC\u0646)",
+    unit: "USD/t",
+    category: "physical",
+    note: "\u0633\u0631\u06CC \u067E\u0631\u06CC\u0645\u06CC\u0648\u0645 \u06CC\u0627\u0646\u06AF\u0634\u0627\u0646 \u2014 \u062F\u0627\u062F\u0647\u0654 \u0634\u06A9\u0627\u0641 \u067E\u0644\u062A\u0641\u0631\u0645.",
+    queries: [
+      "Yangshan alumina premium CIF China USD per tonne this week",
+      "alumina premium Yangshan Platts SMM USD/tonne"
+    ]
+  },
+  {
+    id: "CN_POWER",
+    label: "\u0642\u06CC\u0645\u062A \u0628\u0631\u0642 \u0635\u0646\u0639\u062A\u06CC \u0630\u0648\u0628 \u0686\u06CC\u0646",
+    unit: "CNY/kWh",
+    category: "china",
+    note: "\u0645\u06CC\u0627\u0646\u06AF\u06CC\u0646 \u0648\u0632\u0646\u06CC \u0642\u06CC\u0645\u062A \u0628\u0631\u0642 \u0635\u0646\u0639\u062A\u06CC \u0630\u0648\u0628 \u0686\u06CC\u0646 \u0628\u0631\u0627\u06CC \u0645\u0648\u062A\u0648\u0631 \u062A\u062D\u0644\u06CC\u0644.",
+    queries: [
+      "China aluminium smelter industrial electricity price CNY per kWh 2026",
+      "\u4E2D\u56FD \u7535\u89E3\u94DD \u5DE5\u4E1A\u7535\u4EF7 \u5143/\u5343\u74E6\u65F6 2026"
+    ]
+  },
+  {
+    id: "CAUSTIC_SODA",
+    label: "\u0633\u0648\u062F \u0633\u0648\u0632\u0622\u0648\u0631 \u0686\u06CC\u0646 (\u06F3\u06F2\u066A)",
+    unit: "CNY/t",
+    category: "china",
+    note: "\u0647\u0632\u06CC\u0646\u0647\u0654 \u067E\u0627\u0644\u0627\u06CC\u0634 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u061B \u067E\u0627\u06CC\u0647\u0654 \u06F1\u06F0\u06F0\u066A.",
+    queries: [
+      "China caustic soda 32% price CNY per tonne latest",
+      "\u4E2D\u56FD 32% \u6DB2\u78B1 \u4EF7\u683C \u5143/\u5428 \u6700\u65B0"
+    ]
+  },
+  {
+    id: "CN_AL_SOCIAL",
+    label: "\u0645\u0648\u062C\u0648\u062F\u06CC \u0627\u062C\u062A\u0645\u0627\u0639\u06CC \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0686\u06CC\u0646",
+    unit: "kt",
+    category: "china",
+    note: "\u0645\u0648\u062C\u0648\u062F\u06CC \u0627\u062C\u062A\u0645\u0627\u0639\u06CC \u0634\u0645\u0634 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0686\u06CC\u0646 (SMM).",
+    queries: [
+      "China aluminium ingot social inventory SMM thousand tonnes latest",
+      "\u4E2D\u56FD \u7535\u89E3\u94DD \u793E\u4F1A\u5E93\u5B58 \u4E07\u5428 \u6700\u65B0"
+    ]
+  },
+  {
+    id: "CN_AO_CAP",
+    label: "\u0638\u0631\u0641\u06CC\u062A \u0646\u0635\u0628\u200C\u0634\u062F\u0647\u0654 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u06CC \u0686\u06CC\u0646",
+    unit: "Mt/y",
+    category: "china",
+    note: "\u0638\u0631\u0641\u06CC\u062A \u0646\u0635\u0628\u200C\u0634\u062F\u0647\u0654 \u0633\u0627\u0644\u0627\u0646\u0647 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u06CC \u0686\u06CC\u0646.",
+    queries: [
+      "China alumina installed capacity million tonnes per year 2026",
+      "\u4E2D\u56FD \u6C27\u5316\u94DD \u5EFA\u6210\u4EA7\u80FD \u4E07\u5428 2026"
+    ]
+  },
+  {
+    id: "CN_AO_RUN",
+    label: "\u0638\u0631\u0641\u06CC\u062A \u0641\u0639\u0627\u0644 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u06CC \u0686\u06CC\u0646",
+    unit: "Mt/y",
+    category: "china",
+    note: "\u0638\u0631\u0641\u06CC\u062A \u0641\u0639\u0627\u0644 \u0633\u0627\u0644\u0627\u0646\u0647 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u06CC \u0686\u06CC\u0646.",
+    queries: [
+      "China alumina operating capacity million tonnes per year 2026",
+      "\u4E2D\u56FD \u6C27\u5316\u94DD \u8FD0\u884C\u4EA7\u80FD \u4E07\u5428 2026"
+    ]
+  },
+  {
+    id: "CN_AL_RUN",
+    label: "\u0638\u0631\u0641\u06CC\u062A \u0641\u0639\u0627\u0644 \u0630\u0648\u0628 \u0686\u06CC\u0646",
+    unit: "Mt/y",
+    category: "china",
+    note: "\u0638\u0631\u0641\u06CC\u062A \u0641\u0639\u0627\u0644 \u0633\u0627\u0644\u0627\u0646\u0647 \u0630\u0648\u0628 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 \u0686\u06CC\u0646 \u062F\u0631 \u0628\u0631\u0627\u0628\u0631 \u0633\u0642\u0641 \u0638\u0631\u0641\u06CC\u062A.",
+    queries: [
+      "China aluminium smelting operating capacity million tonnes 2026",
+      "\u4E2D\u56FD \u7535\u89E3\u94DD \u8FD0\u884C\u4EA7\u80FD \u4E07\u5428 2026"
+    ]
+  },
+  {
+    id: "USDCNY_FIX",
+    label: "\u0646\u0631\u062E \u0645\u0631\u06A9\u0632\u06CC \u062F\u0644\u0627\u0631/\u06CC\u0648\u0627\u0646 (PBOC)",
+    unit: "CNY",
+    category: "macro",
+    note: "\u0646\u0631\u062E \u0645\u0631\u06A9\u0632\u06CC \u0631\u0648\u0632\u0627\u0646\u0647\u0654 \u0628\u0627\u0646\u06A9 \u062E\u0644\u0642 \u0686\u06CC\u0646.",
+    queries: [
+      "PBOC USD CNY central parity rate today",
+      "\u4EBA\u6C11\u5E01 \u5BF9 \u7F8E\u5143 \u4E2D\u95F4\u4EF7 \u4ECA\u65E5"
+    ]
+  },
+  {
+    id: "LME_IV_3M",
+    label: "\u0646\u0648\u0633\u0627\u0646 \u0636\u0645\u0646\u06CC \u06F3\u0645\u0627\u0647\u0647\u0654 \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645 LME",
+    unit: "%",
+    category: "positioning",
+    note: "\u0646\u0648\u0633\u0627\u0646 \u0636\u0645\u0646\u06CC \u0627\u062E\u062A\u06CC\u0627\u0631 \u06F3\u0645\u0627\u0647\u0647 LME.",
+    queries: [
+      "LME aluminium 3 month implied volatility index today",
+      "LME aluminium options implied volatility 3M"
+    ]
+  },
+  {
+    id: "AO_FOB_CN",
+    label: "\u0622\u0644\u0648\u0645\u06CC\u0646\u0627 FOB \u0686\u06CC\u0646",
+    unit: "USD/t",
+    category: "physical",
+    note: "\u0642\u06CC\u0645\u062A \u062E\u0631\u06CC\u062F \u0622\u0644\u0648\u0645\u06CC\u0646\u0627 FOB \u0686\u06CC\u0646 \u0628\u0647 \u062F\u0644\u0627\u0631 (\u0642\u0631\u0627\u0631\u062F\u0627\u062F/\u06A9\u0627\u0631\u06AF\u0632\u0627\u0631).",
+    queries: [
+      "alumina FOB China price USD per tonne 2026",
+      "alumina FOB China contract price USD/mt"
+    ]
+  },
+  {
+    id: "COTR_MM_NET",
+    label: "\u062E\u0627\u0644\u0635 \u0645\u0648\u0642\u0639\u06CC\u062A \u0635\u0646\u062F\u0648\u0642\u200C\u0647\u0627\u06CC LME (COTR)",
+    unit: "lots",
+    category: "positioning",
+    note: "\u062E\u0627\u0644\u0635 \u0645\u0648\u0642\u0639\u06CC\u062A \u0645\u0639\u0627\u0645\u0644\u0647\u200C\u06AF\u0631\u0627\u0646 \u0645\u062F\u06CC\u0631\u06CC\u062A\u200C\u0634\u062F\u0647 \u062F\u0631 \u06AF\u0632\u0627\u0631\u0634 COTR \u0628\u0648\u0631\u0633 LME.",
+    queries: [
+      "LME aluminium COTR net managed money position lots latest",
+      "LME COTR aluminium investment fund net long lots"
+    ]
+  }
+];
+var WEB_NEWS_TOPICS = [
+  "LME aluminium price today",
+  "China alumina price SMM today",
+  "bauxite Guinea alumina supply news",
+  "SHFE aluminium alumina futures news",
+  "aluminium smelter tariff capacity news"
+];
+function findResearchCatalog(id) {
+  const key = id.trim().toLowerCase();
+  return RESEARCH_CATALOG.find((e) => e.id.toLowerCase() === key) ?? null;
+}
+
 // src/adapters.ts
 var UA = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   Accept: "application/json, text/xml, application/xml, text/html, */*"
 };
-function sleep(ms) {
+function sleep2(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 function decodeHtml(str) {
@@ -1661,7 +2288,7 @@ var WestmetallAdapter = class _WestmetallAdapter extends Adapter {
       } catch (e) {
         this.err(e instanceof Error ? e.message : String(e));
       }
-      await sleep(every * 1e3);
+      await sleep2(every * 1e3);
     }
   }
 };
@@ -1733,7 +2360,7 @@ var RssAdapter = class _RssAdapter extends Adapter {
       }
       this.count += total;
       this.ok(`${feeds.length} feeds \xB7 ${total} items scanned`);
-      await sleep(every * 1e3);
+      await sleep2(every * 1e3);
     }
   }
 };
@@ -1869,7 +2496,7 @@ var MetalChartsAdapter = class extends Adapter {
     const every = Math.max(60, Number(this.cfg.interval_seconds ?? 360));
     while (!this.stopFlag) {
       await this.fetchPrices();
-      await sleep(every * 1e3);
+      await sleep2(every * 1e3);
     }
   }
 };
@@ -1932,7 +2559,7 @@ var ExchangeRateApiAdapter = class extends Adapter {
     const every = Math.max(300, Number(this.cfg.interval_seconds ?? 1800));
     while (!this.stopFlag) {
       await this.fetchLatest();
-      await sleep(every * 1e3);
+      await sleep2(every * 1e3);
     }
   }
 };
@@ -2084,7 +2711,7 @@ var FinancialNewsAdapter = class extends Adapter {
     const every = Math.max(180, Number(this.cfg.interval_seconds ?? 300));
     while (!this.stopFlag) {
       await this.pullNow(true);
-      await sleep(every * 1e3);
+      await sleep2(every * 1e3);
     }
   }
 };
@@ -2645,6 +3272,43 @@ async function pullNews() {
   const meta = await fn.pullNow(true);
   mark("financialnews", meta.fetchedCount > 0 ? "ok" : "err", `${meta.fetchedCount} items \xB7 ${meta.providers.join(" + ")}`, meta.fetchedCount);
 }
+async function pullWebIntel() {
+  const env = {
+    TAVILY_API_KEY: process.env.TAVILY_API_KEY,
+    FIRECRAWL_API_KEY: process.env.FIRECRAWL_API_KEY
+  };
+  const status = webIntelStatus(env);
+  if (!status.ready) {
+    mark("webintel", "off", "TAVILY_API_KEY / FIRECRAWL_API_KEY missing");
+    return;
+  }
+  const s = sourceState("webintel");
+  const idx = (s.cursor ?? 0) % WEB_NEWS_TOPICS.length;
+  const query = WEB_NEWS_TOPICS[idx];
+  s.cursor = (idx + 1) % WEB_NEWS_TOPICS.length;
+  const out = await researchSearch(env, query, { limit: 6, topic: "news" });
+  const items = out.results.filter((r) => r.title && r.url).map((r) => ({
+    title: r.title,
+    url: r.url,
+    src: `${r.provider === "tavily" ? "Tavily" : "Firecrawl"} \xB7 ${r.domain}`.slice(0, 60),
+    ts: r.publishedAt || (/* @__PURE__ */ new Date()).toISOString(),
+    summary: (r.snippet || r.title).slice(0, 400)
+  }));
+  if (items.length > 0) await hubRefNews().publishNews(items);
+  const okProviders = [
+    out.providers.tavily.ok ? "Tavily" : "",
+    out.providers.firecrawl.ok ? "Firecrawl" : ""
+  ].filter(Boolean);
+  mark(
+    "webintel",
+    okProviders.length > 0 ? "ok" : "err",
+    `${items.length} items \xB7 ${okProviders.join(" + ") || "providers failed"} \xB7 ${query}`,
+    items.length
+  );
+}
+function hubRefNews() {
+  return getHub();
+}
 async function pullExchangeRate() {
   const er = getExchangeRate();
   const res = await er.getRates(true);
@@ -2668,6 +3332,7 @@ var SOURCES = [
   { name: "yahoo", ttl: 3 * 6e4, pull: pullYahoo },
   { name: "rss", ttl: 10 * 6e4, pull: pullRss },
   { name: "financialnews", ttl: 10 * 6e4, pull: pullNews },
+  { name: "webintel", ttl: 15 * 6e4, pull: pullWebIntel },
   { name: "exchangerate", ttl: 10 * 6e4, pull: pullExchangeRate },
   { name: "metalcharts", ttl: 6 * 6e4, pull: pullMetalCharts }
 ];
@@ -2689,6 +3354,7 @@ var COST = {
   tgju: 4,
   rss: RSS_BATCH + 3,
   financialnews: 4,
+  webintel: 2,
   exchangerate: 1,
   metalcharts: 1
 };
@@ -2862,6 +3528,9 @@ async function refresh(env, opts = {}) {
     await writeState(env, serializeState());
   } catch {
   }
+}
+function grantFetchBudget(n2 = 12) {
+  fetchBudget = Math.max(fetchBudget, Math.max(1, Math.round(n2)));
 }
 function statusMap() {
   const out = {};
@@ -8526,6 +9195,9 @@ var CHINA_PRICES_DATA = {
 function chinaPricesPayload() {
   return CHINA_PRICES_DATA;
 }
+function verifiedChinaRow(id) {
+  return CHINA_PRICES_DATA.rows.find((r) => r.id === id) ?? null;
+}
 
 // src/ai-context.ts
 var n = (v, d = 1) => typeof v === "number" && Number.isFinite(v) ? v.toFixed(d) : "\u2014";
@@ -8600,6 +9272,21 @@ function aiSectionContext() {
   } catch {
   }
   return parts.join("\n\n");
+}
+function researchEnv(env) {
+  return { TAVILY_API_KEY: env.TAVILY_API_KEY, FIRECRAWL_API_KEY: env.FIRECRAWL_API_KEY };
+}
+function researchUnavailable(env) {
+  const providers = webIntelStatus(researchEnv(env));
+  if (providers.ready) return null;
+  return json2(
+    {
+      ok: false,
+      detail: "TAVILY_API_KEY / FIRECRAWL_API_KEY are not set. Save them in Settings \u2192 Project settings \u2192 Secrets.",
+      providers
+    },
+    503
+  );
 }
 async function aiTest(env, prompt) {
   const out = await jarvisRespond(env, prompt, 200);
@@ -9222,6 +9909,32 @@ function focusPayload() {
   };
   const rows = FOCUS_DEFS.map((def) => {
     if (def.ids.length === 0) {
+      const verified = verifiedChinaRow(def.key);
+      if (verified && verified.value !== null) {
+        return {
+          key: def.key,
+          label: def.label,
+          sub: def.sub,
+          unit: def.unit,
+          id: def.key,
+          status: "ok",
+          note: verified.note || "\u0628\u0627 \u062D\u062F\u0627\u0642\u0644 \u062F\u0648 \u0645\u0646\u0628\u0639 \u0645\u0639\u062A\u0628\u0631 \u062A\u0623\u06CC\u06CC\u062F \u0634\u062F\u0647 \u0627\u0633\u062A",
+          latest: verified.value,
+          src: verified.sources.filter((s) => s.agrees).map((s) => s.domain).join(" + "),
+          asOf: verified.date,
+          delayed: false,
+          bid: null,
+          ask: null,
+          series7: [],
+          series30: [],
+          change7: null,
+          change30: null,
+          delta7: null,
+          delta30: null,
+          points: 0,
+          verifiedBy: verified.verifiedBy
+        };
+      }
       return {
         key: def.key,
         label: def.label,
@@ -9412,12 +10125,83 @@ var app_default = {
           await refresh(env);
           return json2(anomaliesPayload());
         }
-        if (route === "focus") {
-          await refresh(env);
-          return json2(focusPayload(getHub(), statusMap()));
-        }
         if (route === "china-prices") {
           return json2(chinaPricesPayload());
+        }
+        if (route === "research/status") {
+          const providers = webIntelStatus(researchEnv(env));
+          return json2({
+            ok: true,
+            generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+            ...providers,
+            catalog: RESEARCH_CATALOG.map(({ id, label, unit, category, note }) => ({ id, label, unit, category, note })),
+            newsTopics: WEB_NEWS_TOPICS
+          });
+        }
+        if (route === "research/catalog") {
+          return json2({ ok: true, catalog: RESEARCH_CATALOG, newsTopics: WEB_NEWS_TOPICS });
+        }
+        if (route === "research/missing") {
+          await refresh(env);
+          const f = focusPayload();
+          const off = f.rows.filter((r) => r.status !== "ok").map((r) => ({ key: r.key, label: r.label, unit: r.unit, note: r.note }));
+          return json2({
+            ok: true,
+            generatedAt: f.generatedAt,
+            providers: webIntelStatus(researchEnv(env)),
+            focusOff: off,
+            catalog: RESEARCH_CATALOG,
+            sources: statusMap()
+          });
+        }
+        if (route === "research/search") {
+          const q2 = String(url.searchParams.get("q") || "").trim();
+          if (!q2) return json2({ ok: false, detail: "q is required" }, 400);
+          const unavailable = researchUnavailable(env);
+          if (unavailable) return unavailable;
+          grantFetchBudget(14);
+          const limit = Math.min(20, Math.max(1, Math.round(num(url.searchParams.get("limit") ?? 8, 8))));
+          const topic = url.searchParams.get("topic") === "news" ? "news" : "general";
+          return json2({ ok: true, ...await researchSearch(researchEnv(env), q2, { limit, topic }) });
+        }
+        if (route === "research/extract" && request.method === "POST") {
+          const unavailable = researchUnavailable(env);
+          if (unavailable) return unavailable;
+          const body = await request.json().catch(() => ({}));
+          const urls = Array.isArray(body.urls) ? body.urls : body.url ? [body.url] : [];
+          const query = typeof body.query === "string" ? body.query.trim() : "";
+          if (urls.length === 0 && !query) return json2({ ok: false, detail: "url, urls or query is required" }, 400);
+          grantFetchBudget(16);
+          return json2({
+            ok: true,
+            ...await researchExtract(researchEnv(env), {
+              urls,
+              query: query || void 0,
+              limit: body.limit,
+              maxChars: body.maxChars,
+              topic: body.topic
+            })
+          });
+        }
+        if (route === "research/instrument") {
+          const id = String(url.searchParams.get("id") || "").trim();
+          const def = findResearchCatalog(id);
+          if (!def) return json2({ ok: false, detail: "unknown instrument id" }, 404);
+          const unavailable = researchUnavailable(env);
+          if (unavailable) return unavailable;
+          grantFetchBudget(18);
+          const q2 = String(url.searchParams.get("q") || "").trim();
+          const extract = url.searchParams.get("extract") !== "0";
+          const limit = Math.min(15, Math.max(1, Math.round(num(url.searchParams.get("limit") ?? 6, 6))));
+          const scrapeLimit = Math.min(5, Math.max(0, Math.round(num(url.searchParams.get("scrape") ?? 2, 2))));
+          return json2({
+            ok: true,
+            ...await researchInstrument(
+              researchEnv(env),
+              q2 ? { ...def, queries: [q2] } : def,
+              { extract, limit, scrapeLimit }
+            )
+          });
         }
         if (route.startsWith("analysis/")) {
           await refresh(env);
