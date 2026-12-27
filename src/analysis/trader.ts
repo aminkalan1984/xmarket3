@@ -43,6 +43,7 @@ export interface TraderMargin {
   qp: { sell: string; buy: string };
   alpha: number | null;
   sellPrice: number | null;
+  sellCurve: Traced | null; // three-month leg of the M+1 estimate
   aluminaUsd: number | null; // FOB USD/t alumina
   aluminaDelivered: number | null;
   grossSpread: number | null;
@@ -115,7 +116,7 @@ export function traderMargin(da: DataAccess, cfg: AnalysisConfig, overrides: Rec
   if (needFx && vat === null) missing.push({ id: 'cn_vat', reason: 'پارامتر لازم (فقط برای تبدیل قیمت یوانی)' });
   const res: TraderMargin = {
     ok: false, missing, partial, sellRef: T.sell_ref, buyRef: model ? (model.mode === 'fixed' ? 'AO_FOB_FIXED' : (model.ref as string)) : T.buy_ref, buyModel: model,
-    qp: { sell: T.sell_qp, buy: T.buy_qp }, alpha, sellPrice: null, aluminaUsd: null, aluminaDelivered: null, grossSpread: null, costs: {}, netSpread: null,
+    qp: { sell: T.sell_qp, buy: T.buy_qp }, alpha, sellPrice: null, sellCurve: null, aluminaUsd: null, aluminaDelivered: null, grossSpread: null, costs: {}, netSpread: null,
     greeks: null, risk: null, inputs: [sell, buy, needFx ? fx : null].filter(Boolean) as Traced[], history: [], decomp: [], financeRatePct: null,
   };
   if (missing.length || !sell || !model || !buy || alpha === null) return res;
@@ -132,6 +133,7 @@ export function traderMargin(da: DataAccess, cfg: AnalysisConfig, overrides: Rec
       missing.push({ id: 'LME_3M', reason: 'برآورد ماه بعد به مظنهٔ سه‌ماههٔ معتبر و هم‌زمان نیاز دارد' });
     }
     if (!c3 || missing.length) return res;
+    res.sellCurve = c3;
     res.inputs.push(c3);
     const now = new Date(da.nowMs());
     const mid = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 15);

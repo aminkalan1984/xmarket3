@@ -7132,6 +7132,7 @@ function traderMargin(da, cfg2, overrides = {}) {
     qp: { sell: T.sell_qp, buy: T.buy_qp },
     alpha,
     sellPrice: null,
+    sellCurve: null,
     aluminaUsd: null,
     aluminaDelivered: null,
     grossSpread: null,
@@ -7156,6 +7157,7 @@ function traderMargin(da, cfg2, overrides = {}) {
       missing.push({ id: "LME_3M", reason: "\u0628\u0631\u0622\u0648\u0631\u062F \u0645\u0627\u0647 \u0628\u0639\u062F \u0628\u0647 \u0645\u0638\u0646\u0647\u0654 \u0633\u0647\u200C\u0645\u0627\u0647\u0647\u0654 \u0645\u0639\u062A\u0628\u0631 \u0648 \u0647\u0645\u200C\u0632\u0645\u0627\u0646 \u0646\u06CC\u0627\u0632 \u062F\u0627\u0631\u062F" });
     }
     if (!c3 || missing.length) return res;
+    res.sellCurve = c3;
     res.inputs.push(c3);
     const now = new Date(da.nowMs());
     const mid = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 15);
@@ -7684,14 +7686,16 @@ function renderMarkdown(p) {
   const t = s.trader;
   if (!t.ok) push(`\u0634\u0648\u0627\u0647\u062F \u06A9\u0627\u0641\u06CC \u0646\u06CC\u0633\u062A: ${t.missing.map((m) => `${m.id} (${m.reason})`).join("\u060C ")}`, "");
   else {
+    const [sale, purchase, conversion] = t.inputs;
+    const purchaseEvidence = [purchase, t.buyModel?.toUsd === "cny_exvat" ? conversion : void 0].filter((input) => !!input);
     push(
       `${LBL.inference} \u0641\u0631\u0645\u0648\u0644: \`spread = QP(${t.sellRef}, ${t.qp.sell}) \u2212 \u03B1 \xD7 [FOB(${t.buyModel?.desc ?? t.buyRef}) + \u062D\u0645\u0644 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627] \u2212 \u062A\u0648\u0644\u06CC\u0646\u06AF \u2212 \u0644\u062C\u0633\u062A\u06CC\u06A9 \u2212 \u0645\u0627\u0644\u06CC \u2212 \u067E\u0648\u0634\u0634\``,
       "",
       "| \u062C\u0632\u0621 | \u0645\u0642\u062F\u0627\u0631 (USD/t \u0622\u0644\u0648\u0645\u06CC\u0646\u06CC\u0648\u0645) | \u0645\u0646\u0628\u0639 |",
       "|---|---:|---|",
-      `| \u0642\u06CC\u0645\u062A \u0641\u0631\u0648\u0634 \u0628\u0631\u0622\u0648\u0631\u062F\u06CC QP | ${fmt3(t.sellPrice, 1)} | ${t.inputs[0] ? tag(t.inputs[0]) : ""} ${t.qp.sell === "M+1_avg" ? "(\u062F\u0631\u0648\u0646\u200C\u06CC\u0627\u0628\u06CC Cash\u21923M \u062A\u0627 \u0645\u06CC\u0627\u0646\u0647\u0654 \u0645\u0627\u0647 \u0628\u0639\u062F)" : ""} |`,
+      `| \u0642\u06CC\u0645\u062A \u0641\u0631\u0648\u0634 \u0628\u0631\u0622\u0648\u0631\u062F\u06CC QP | ${fmt3(t.sellPrice, 1)} | ${sale ? tag(sale) : ""} ${t.sellCurve ? tag(t.sellCurve) + " (\u062F\u0631\u0648\u0646\u200C\u06CC\u0627\u0628\u06CC \u062A\u0627 \u0645\u06CC\u0627\u0646\u0647\u0654 \u0645\u0627\u0647 \u0628\u0639\u062F)" : ""} |`,
       `| \u03B1 (\u062A\u0646 \u0622\u0644\u0648\u0645\u06CC\u0646\u0627/\u062A\u0646) | ${fmt3(t.alpha, 2)} | ${LBL.assumption} config |`,
-      `| \u0642\u06CC\u0645\u062A \u062E\u0631\u06CC\u062F \u0622\u0644\u0648\u0645\u06CC\u0646\u0627 FOB \u0686\u06CC\u0646 (USD/t \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u061B \u0645\u062F\u0644: ${t.buyModel?.mode ?? "\u2014"}) | ${fmt3(t.aluminaUsd, 1)} | ${t.inputs[1] ? tag(t.inputs[1]) : ""} ${t.inputs[2] ? tag(t.inputs[2]) : ""} |`,
+      `| \u0642\u06CC\u0645\u062A \u062E\u0631\u06CC\u062F \u0622\u0644\u0648\u0645\u06CC\u0646\u0627 FOB \u0686\u06CC\u0646 (USD/t \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u061B \u0645\u062F\u0644: ${t.buyModel?.mode ?? "\u2014"}) | ${fmt3(t.aluminaUsd, 1)} | ${purchaseEvidence.map(tag).join(" ")} |`,
       `| \u0622\u0644\u0648\u0645\u06CC\u0646\u0627\u06CC \u062A\u062D\u0648\u06CC\u0644\u06CC | ${fmt3(t.aluminaDelivered, 1)} | |`,
       `| **\u0627\u0633\u067E\u0631\u062F \u0646\u0627\u062E\u0627\u0644\u0635** | **${fmt3(t.grossSpread, 1)}** | ${LBL.inference} |`
     );

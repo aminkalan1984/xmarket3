@@ -135,11 +135,13 @@ export function renderMarkdown(p: EvidencePack): string {
   const t = s.trader;
   if (!t.ok) push(`شواهد کافی نیست: ${t.missing.map((m) => `${m.id} (${m.reason})`).join('، ')}`, '');
   else {
+    const [sale, purchase, conversion] = t.inputs;
+    const purchaseEvidence = [purchase, t.buyModel?.toUsd === 'cny_exvat' ? conversion : undefined].filter((input): input is Traced => !!input);
     push(`${LBL.inference} فرمول: \`spread = QP(${t.sellRef}, ${t.qp.sell}) − α × [FOB(${t.buyModel?.desc ?? t.buyRef}) + حمل آلومینا] − تولینگ − لجستیک − مالی − پوشش\``, '',
       '| جزء | مقدار (USD/t آلومینیوم) | منبع |', '|---|---:|---|',
-      `| قیمت فروش برآوردی QP | ${fmt(t.sellPrice, 1)} | ${t.inputs[0] ? tag(t.inputs[0]) : ''} ${t.qp.sell === 'M+1_avg' ? '(درون‌یابی Cash→3M تا میانهٔ ماه بعد)' : ''} |`,
+      `| قیمت فروش برآوردی QP | ${fmt(t.sellPrice, 1)} | ${sale ? tag(sale) : ''} ${t.sellCurve ? tag(t.sellCurve) + ' (درون‌یابی تا میانهٔ ماه بعد)' : ''} |`,
       `| α (تن آلومینا/تن) | ${fmt(t.alpha, 2)} | ${LBL.assumption} config |`,
-      `| قیمت خرید آلومینا FOB چین (USD/t آلومینا؛ مدل: ${t.buyModel?.mode ?? '—'}) | ${fmt(t.aluminaUsd, 1)} | ${t.inputs[1] ? tag(t.inputs[1]) : ''} ${t.inputs[2] ? tag(t.inputs[2]) : ''} |`,
+      `| قیمت خرید آلومینا FOB چین (USD/t آلومینا؛ مدل: ${t.buyModel?.mode ?? '—'}) | ${fmt(t.aluminaUsd, 1)} | ${purchaseEvidence.map(tag).join(' ')} |`,
       `| آلومینای تحویلی | ${fmt(t.aluminaDelivered, 1)} | |`,
       `| **اسپرد ناخالص** | **${fmt(t.grossSpread, 1)}** | ${LBL.inference} |`);
     for (const [k, v] of Object.entries(t.costs)) push(`| هزینهٔ ${k} | ${v === null ? 'نامعلوم' : fmt(v, 1)} | ${LBL.assumption} |`);
