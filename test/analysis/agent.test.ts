@@ -81,5 +81,9 @@ test('agent holds stale forecasts, records runs, and answers from data without a
   const out = await agentAnswer({ prompt:'پیش‌بینی آلومینا یک ماه آینده' }, r, {});
   assert.match(out.reply, /توقف پیش‌بینی/);
   assert.match(out.model, /تحلیل محلی/);
+  for (const term of ['سه‌ماهه', 'سه ماه', '۳‌ماهه', '۳ماهه', '۶۳ جلسه']) {
+    const answer = await agentAnswer({ prompt: 'پیش‌بینی ' + term + ' لندن' }, r, {});
+    assert.match(answer.reply, /برآورد 63 جلسه/);
+  }
   assert.equal(r.persistent, true);
 });

@@ -36,7 +36,7 @@ export async function agentAnswer(body: AiRequest, report: AgentReport, env: AiE
       }
     } catch { /* invalid planning output: keep the local route */ }
   }
-  const h = /63|سه ماه|3 ماه/.test(prompt) ? 63 : /هفته|\b5\b/.test(prompt) ? 5 : 21;
+  const h = /\b63\b|(?:سه|\b3)[\s\u200c]*ماه/.test(prompt) ? 63 : /هفته|\b5\b/.test(prompt) ? 5 : 21;
   const match = (text: string) => report.cards.filter(card =>
     text.toUpperCase().includes(card.id) || text.includes(card.label) ||
     (card.id === 'SHFE_AO' && /آلومینا(?!یی)|الومینا|\bAO\b/i.test(text)) ||
