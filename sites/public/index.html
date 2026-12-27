@@ -720,6 +720,11 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
   const GROUPS = {LME:'بورس فلزات لندن', CHN:'چین · شانگهای · SMM', RAW:'مواد اولیه و حمل', PRM:'پریمیوم فیزیکی', MAC:'کلان و ارز', IRN:'ایران', EQT:'سهام تولیدکنندگان', DRV:'شاخص‌های محاسباتی زنده'};
   const SRC_PRIORITY = {BBG:1, GATEWAY:2, WESTMETALL:3, METALCHARTS:3, SHFE:3, SINA:3, ECB:4, TREASURY:4, TGJU:4, CNBC:4, YAHOO:5, NAVASAN:4, CSV:4, HTTP:5, MANUAL:6, SIM:8, SNAPSHOT:9};
   const FRESH = {rt:5*60e3, d:4*DAY, w:10*DAY, m:40*DAY, q:100*DAY};
+  function quoteAge(q, now) {
+    const age = now - q.ts;
+    return srcBase(q.src) === 'WESTMETALL' && q.cad === 'd' && q.ts % DAY === 0
+      ? Math.floor(age / DAY) * DAY : age;
+  }
 
   // Registry rules (thresholds transcribed from the file's 17-field register; ‘pct’ rules use daily history).
   const RULES = [
@@ -825,7 +830,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
       const m = META[r.id], now = this.now(), fresh = FRESH[m.freq] || 4 * DAY;
       const items = Object.values(r.bySrc);
       if (!items.length) { r.best = null; return; }
-      const live = items.filter(x => now - x.ts <= (FRESH[x.cad] || fresh));
+      const live = items.filter(x => quoteAge(x, now) <= (FRESH[x.cad] || fresh));
       const pool = live.length ? live : items;
       pool.sort((a, b) => live.length ? (prio(a.src) - prio(b.src) || b.ts - a.ts) : (b.ts - a.ts || prio(a.src) - prio(b.src)));
       const best = pool[0];
@@ -844,7 +849,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
         const sts = m.inputs.map(i => this.status(i)); const w = sts.reduce((a, b) => order.indexOf(b.code) < order.indexOf(a.code) ? b : a);
         return {code:w.code, label:w.label + ' (ورودی‌ها)', age:this.now() - r.best.ts};
       }
-      const b = r.best, s = srcBase(b.src), age = this.now() - b.ts, fresh = FRESH[b.cad || m.freq] || 4 * DAY;
+      const b = r.best, s = srcBase(b.src), age = quoteAge(b, this.now()), fresh = FRESH[b.cad || m.freq] || 4 * DAY;
       if (r.misaligned) return {code:'MIS', label:'ناهم‌تاریخ', age};
       if (s === 'SIM') return {code:'SIM', label:'شبیه‌سازی', age};
       if (s === 'SNAPSHOT') return {code:'SNAP', label:'برش فایل', age};

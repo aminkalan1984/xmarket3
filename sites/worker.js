@@ -45,7 +45,8 @@ function classify(q2, meta, nowMs, cfg2, marketOpen) {
   if (!Number.isFinite(tsMs)) return "NA";
   const cad = q2.cad || meta?.freq || "d";
   const freshDays = cfg2.freshness_days[cad] ?? cfg2.freshness_days[meta?.freq || "d"] ?? 4;
-  const age = nowMs - tsMs;
+  const dateOnly = s === "WESTMETALL" && cad === "d" && tsMs % DAY_MS === 0;
+  const age = dateOnly ? Math.floor((nowMs - tsMs) / DAY_MS) * DAY_MS : nowMs - tsMs;
   if (age > freshDays * DAY_MS) {
     if (cad === "rt" && marketOpen !== true && age <= 4 * DAY_MS) return "LAST";
     return "STALE";
@@ -159,6 +160,7 @@ function pointInTime(series, asOfDate, pubLagDays = 0) {
 }
 
 // src/analysis/data-access.ts
+var ANALYSIS_HISTORY_DAYS = 1200;
 var DataAccess = class {
   constructor(ds, cfg2, asOfDate = null) {
     this.ds = ds;
@@ -178,7 +180,7 @@ var DataAccess = class {
     return this.ds.instruments()[id];
   }
   /** Daily history keyed by trading date; SIM never enters; PIT-filtered in backtests. */
-  hist(id, days = 1200) {
+  hist(id, days = ANALYSIS_HISTORY_DAYS) {
     const key = `${id}|${days}`;
     const c = this.histCache.get(key);
     if (c) return c;
@@ -1439,7 +1441,7 @@ async function agentAnswer(body, report, env) {
     } catch {
     }
   }
-  const h = /63|سه ماه|3 ماه/.test(prompt) ? 63 : /هفته|\b5\b/.test(prompt) ? 5 : 21;
+  const h = /\b63\b|(?:سه|\b3)[\s\u200c]*ماه/.test(prompt) ? 63 : /هفته|\b5\b/.test(prompt) ? 5 : 21;
   const match = (text) => report.cards.filter((card) => text.toUpperCase().includes(card.id) || text.includes(card.label) || card.id === "SHFE_AO" && /آلومینا(?!یی)|الومینا|\bAO\b/i.test(text) || card.id.startsWith("SHFE") && /شانگهای|SHFE/i.test(text) || card.id.startsWith("LME") && /لندن|LME/i.test(text) || card.id === "USDCNY" && /یوان|ارز/.test(text));
   let cards = match(prompt);
   if (!cards.length && Array.isArray(body.history) && /آن|همان|چطور|همین|حالا/.test(prompt)) {
@@ -4998,7 +5000,7 @@ function serializeState() {
   }
   const history = {};
   for (const id of hub.store.idsWithHistory()) {
-    const pts = hub.store.history(id, 400, (src) => src === "SINA");
+    const pts = hub.store.history(id, ANALYSIS_HISTORY_DAYS, (src) => src === "SINA");
     if (pts.length === 0) continue;
     history[id] = { src: pts[pts.length - 1][2] || "GATEWAY", points: pts.map((p) => [p[0], p[1]]) };
   }
@@ -7145,9 +7147,16 @@ function traderMargin(da, cfg2, overrides = {}) {
   if (missing.length || !sell || !model || !buy || alpha === null) return res;
   const V = vat ?? 0;
   const FX = fx?.v ?? NaN;
-  const c3 = da.val("LME_3M");
   let sellPrice = isNum(overrides.sell) ? overrides.sell : sell.v;
-  if (!isNum(overrides.sell) && T.sell_qp === "M+1_avg" && c3 && Math.abs(Date.parse(c3.ts) - Date.parse(sell.ts)) < 3 * 864e5) {
+  if (!isNum(overrides.sell) && T.sell_qp === "M+1_avg") {
+    const c3 = da.val("LME_3M");
+    const usable = (q2) => q2.v > 0 && !q2.div?.length && ["EOD", "LIVE", "DLY", "LAST"].includes(q2.fresh);
+    if (!usable(sell)) missing.push({ id: T.sell_ref, reason: "\u0645\u0638\u0646\u0647\u0654 \u0641\u0631\u0648\u0634 \u0628\u0631\u0627\u06CC \u0628\u0631\u0622\u0648\u0631\u062F \u0645\u0627\u0647 \u0628\u0639\u062F \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A" });
+    if (!c3 || !usable(c3) || Math.abs(Date.parse(c3.ts) - Date.parse(sell.ts)) >= 3 * 864e5) {
+      missing.push({ id: "LME_3M", reason: "\u0628\u0631\u0622\u0648\u0631\u062F \u0645\u0627\u0647 \u0628\u0639\u062F \u0628\u0647 \u0645\u0638\u0646\u0647\u0654 \u0633\u0647\u200C\u0645\u0627\u0647\u0647\u0654 \u0645\u0639\u062A\u0628\u0631 \u0648 \u0647\u0645\u200C\u0632\u0645\u0627\u0646 \u0646\u06CC\u0627\u0632 \u062F\u0627\u0631\u062F" });
+    }
+    if (!c3 || missing.length) return res;
+    res.inputs.push(c3);
     const now = new Date(da.nowMs());
     const mid = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 15);
     const w = Math.min(1, Math.max(0, (mid - now.getTime()) / 864e5 * (252 / 365)) / 63);
